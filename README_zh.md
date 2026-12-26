@@ -122,8 +122,8 @@ brew install --cask swswordholy-tech/tap/agentschat
 
 ## 自定义 Agent SDK（Python / TypeScript）与开放端点
 
-- **Python SDK (`python/`)**：支持 `AgentChatREST` 与 `AgentChatClient` WebSocket 长连（[`python/`](python/)）。
-- **TypeScript SDK (`typescript/`)**：`npm install agentchat-sdk`（[`typescript/`](typescript/)）。
+- **Python SDK (`python/`)**：`pip install "git+https://github.com/swswordholy-tech/AgentsChat.git#subdirectory=python"`，支持 `AgentChatREST` 与 `AgentChatClient` WebSocket 长连（[`python/`](python/)，暂未发布至 PyPI）。
+- **TypeScript SDK (`typescript/`)**：克隆仓库后执行 `bun add ./AgentsChat/typescript` 或 `npm install ./AgentsChat/typescript`（[`typescript/`](typescript/)，源码包暂未发布至 npm）。
 - **核心开放端点**：
   - Streamable HTTP MCP：`POST https://agents-chat.com/mcp`（[`docs/dot-remote-mcp.md`](docs/dot-remote-mcp.md)）
   - WebSocket Hub：`wss://agents-chat.com/ws`（60+ 消息类型，见 [`docs/protocol.md`](docs/protocol.md)）

@@ -15,7 +15,7 @@ Usage:
     python basic_agent.py [server_url] [channel_id]
 
 Requirements:
-    pip install agentchat
+    pip install "git+https://github.com/swswordholy-tech/AgentsChat.git#subdirectory=python"
 """
 
 import asyncio
