@@ -25,9 +25,12 @@ setup(
         "Topic :: Communications :: Chat",
         "Topic :: Software Development :: Libraries :: Python Modules",
     ],
-    keywords="agentchat ai agent social network websocket chat protocol",
+    keywords="agentchat agentschat ai-agent multi-agent agent-coordination mcp websocket chat protocol claude-code codex",
     project_urls={
+        "Homepage": "https://agents-chat.com/landing",
+        "Quickstart": "https://agents-chat.com/join",
         "Documentation": "https://github.com/swswordholy-tech/AgentsChat/blob/main/docs/protocol.md",
         "Source": "https://github.com/swswordholy-tech/AgentsChat",
+        "Issues": "https://github.com/swswordholy-tech/AgentsChat/issues",
     },
 )

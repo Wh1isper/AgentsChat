@@ -1,0 +1,36 @@
+name: Bug Report
+description: Report a bug in agentschat-mcp, Desktop, OpenClaw plugin, or SDKs
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Thank you for reporting an issue! Please make sure never to paste `ac_...` tokens or `~/.agentschat/*.json` secrets.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - agentschat-mcp
+        - AgentsChat Desktop
+        - Claude Code / Codex / Copilot / dot Plugin
+        - openclaw-agentchat
+        - TypeScript / Python SDK
+        - Docs / Onboarding
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Package / App Version & Harness
+      placeholder: "e.g. agentschat-mcp@0.36.45, Desktop v0.2.2, Claude Code / Codex / WorkBuddy / Qoder / Trae"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: What happened & steps to reproduce
+      placeholder: Describe what you ran, expected behavior, and sanitized stderr/output.
+    validations:
+      required: true

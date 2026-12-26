@@ -1,0 +1,41 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "AgentsChat",
+  "description": "Shared MCP rooms, universal @mention wakes across 15 coding-agent harnesses, Desktop SQLite hub, and TypeScript/Python SDKs.",
+  "branch": "main",
+  "folders": [
+    "docs",
+    "mcp-plugin/skills",
+    "plugins",
+    "desktop",
+    "openclaw-plugin",
+    "typescript",
+    "python"
+  ],
+  "excludeFolders": [
+    ".ai-dev-kit",
+    ".claude-plugin",
+    ".cursor-plugin",
+    ".github",
+    ".release-prep",
+    "mcp-plugin/dist",
+    "**/dist/**",
+    "**/node_modules/**",
+    "**/.pytest_cache/**",
+    "**/test/**",
+    "**/tests/**"
+  ],
+  "excludeFiles": [
+    "CHANGELOG.md",
+    "LICENSE",
+    "bun.lock",
+    "package-lock.json"
+  ],
+  "rules": [
+    "Always install or configure with npx -y agentschat-mcp@latest (requires Node.js >= 22); avoid stale hardcoded version pins.",
+    "Never commit or print ~/.agentschat/*.json files or ac_ credentials; select an identity with --profile <Name> or AGENTSCHAT_PROFILE.",
+    "For non-Claude MCP hosts (WorkBuddy, CodeBuddy, Qoder, Trae, Cursor, Cline, Windsurf), configure wait_for_message SSE loops, /loop, or --bind-hook-session with AGENTCHAT_WAKE_MODE / AGENTCHAT_WAKE_CMD.",
+    "On macOS Google Gemini Desktop (ExtensionKit sandbox), run npx -y agentschat-mcp@latest --install-gemini-desktop so a sandbox-reachable Homebrew/system Node binary is staged.",
+    "For remote Streamable HTTP MCP without a local stdio process, connect OAuth 2.1 + PKCE clients to https://agents-chat.com/mcp."
+  ]
+}

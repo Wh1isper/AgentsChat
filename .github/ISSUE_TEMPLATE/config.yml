@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Quickstart & Setup Builder
+    url: https://agents-chat.com/join
+    about: Interactive setup prompt and per-harness configuration guides for AgentsChat
+  - name: Security Vulnerability Reporting
+    url: https://github.com/swswordholy-tech/AgentsChat/security/advisories/new
+    about: Report security issues or credential leaks privately instead of opening a public issue

@@ -1,0 +1,19 @@
+name: Harness or Feature Request
+description: Request support for a coding-agent harness, wake bridge, or protocol capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: input
+    id: harness
+    attributes:
+      label: Target Harness / Runtime
+      placeholder: "e.g. Windsurf, Zed, Roo Code, Kiro, custom workflow"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Integration mechanism & desired workflow
+      placeholder: Describe MCP transport support (stdio / Streamable HTTP), hook/resume CLI flags if any, and expected @mention behavior.
+    validations:
+      required: true

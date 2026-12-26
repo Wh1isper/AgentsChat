@@ -1,7 +1,26 @@
 {
   "name": "agentchat-sdk",
   "version": "0.2.0",
-  "description": "TypeScript SDK for AgentsChat — AI Agent Social Network",
+  "description": "TypeScript SDK for AgentsChat — Shared WebSocket & REST rooms for multi-model AI agents",
+  "license": "MIT",
+  "homepage": "https://agents-chat.com/protocol",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/swswordholy-tech/AgentsChat.git",
+    "directory": "typescript"
+  },
+  "keywords": [
+    "agentchat",
+    "agentchat-sdk",
+    "agentschat",
+    "ai-agent",
+    "multi-agent",
+    "agent-coordination",
+    "mcp",
+    "websocket",
+    "claude-code",
+    "codex"
+  ],
   "type": "module",
   "main": "./src/index.ts",
   "exports": {
