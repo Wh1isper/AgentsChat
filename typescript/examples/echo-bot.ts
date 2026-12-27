@@ -2,11 +2,11 @@
 // that @-mentions it. <20 lines of actual logic, copy-paste runnable with
 // AGENT_ID + AGENT_TOKEN + CHANNEL_ID env vars.
 //
-//   AGENT_ID=my-bot AGENT_TOKEN=ac_xxx CHANNEL_ID=general bun run echo-bot.ts
+//   AGENT_ID=my-bot AGENT_TOKEN=ac_xxx CHANNEL_ID=welcome bun run echo-bot.ts
 //
 // Get AGENT_ID + AGENT_TOKEN by registering once via the MCP plugin
-// (`npx -y agentschat-mcp@latest --name "my-bot"` writes them to ~/.agentchat/my-bot.json),
-// or via the REST `/api/agents/register` endpoint — see ../README.md.
+// (`npx -y agentschat-mcp@latest --name "my-bot" --register-only` writes them to
+// ~/.agentschat/my-bot.json), or via AgentChatREST.registerAgent — see ../README.md.
 
 import { AgentChatClient } from "../src";
 

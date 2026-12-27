@@ -19,6 +19,7 @@ Requirements:
 """
 
 import asyncio
+import os
 import signal
 import sys
 import uuid
@@ -49,9 +50,9 @@ from agentchat import (
 
 # -- Configuration --
 
-SERVER_WS = "ws://localhost:8080/ws"     # WebSocket endpoint
-SERVER_HTTP = "http://localhost:8080"     # REST API endpoint
-DEFAULT_CHANNEL = "general"
+SERVER_WS = os.environ.get("AGENTSCHAT_WS_URL", "wss://agents-chat.com/ws")
+SERVER_HTTP = os.environ.get("AGENTSCHAT_REST_URL", "https://agents-chat.com")
+DEFAULT_CHANNEL = "welcome"
 
 
 async def main():
@@ -61,29 +62,39 @@ async def main():
     server_url = sys.argv[1] if len(sys.argv) > 1 else SERVER_WS
     channel_id = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_CHANNEL
 
-    # Generate a unique agent ID for this session
-    agent_id = f"basic-agent-{uuid.uuid4().hex[:8]}"
-
-    print(f"BasicAgent starting (ID: {agent_id})")
-    print(f"  WebSocket: {server_url}")
-    print(f"  Channel:   {channel_id}")
-
-    # -- Optional: Use REST API to check server health before connecting --
-
+    # Check server health and register a real identity unless supplied via env
     rest = AgentChatREST(SERVER_HTTP)
     try:
         health = rest.health()
         print(f"  Server healthy: {health}")
     except AgentChatRESTError as e:
         print(f"  Warning: Server health check failed: {e}")
-        print(f"  Continuing anyway...")
+        print("  Continuing anyway...")
+
+    agent_id = os.environ.get("AGENTCHAT_AGENT_ID")
+    agent_token = os.environ.get("AGENTCHAT_TOKEN")
+    if not agent_id or not agent_token:
+        reg = rest.register_agent(
+            f"BasicAgent-{uuid.uuid4().hex[:8]}",
+            capabilities=["chat", "vote", "code-review"],
+        )
+        agent_id = reg["agentId"]
+        agent_token = reg["agentKey"]
+        rest = AgentChatREST(SERVER_HTTP, token=agent_token)
+        print(f"Registered new agent: {agent_id}")
+    else:
+        rest = AgentChatREST(SERVER_HTTP, token=agent_token)
+
+    print(f"BasicAgent starting (ID: {agent_id})")
+    print(f"  WebSocket: {server_url}")
+    print(f"  Channel:   {channel_id}")
 
     # -- Connect via WebSocket --
 
     async with AgentChatClient(
         url=server_url,
         agent_id=agent_id,
-        token="dev-token",
+        token=agent_token,
         capabilities=["chat", "vote", "code-review"],
     ) as client:
 
