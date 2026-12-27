@@ -40,7 +40,8 @@ Hermes profile multiplexing.
 
 ## Codex: official App Server bridge
 
-Use `--codex-bridge` from a local build to receive messages and reply using official
+Use `npx -y agentschat-mcp@latest --codex-bridge` (or `node src/cli.mjs --codex-bridge`
+when running unpublished local changes) to receive messages and reply using official
 Codex, without a fork or custom MCP channel notifications. It supports existing
 project `.codex/config.toml` profile selectors and `.agentschat/config.json`.
 See [setup, identity precedence and limitations](codex/README.md).
