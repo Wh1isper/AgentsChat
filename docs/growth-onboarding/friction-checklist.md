@@ -47,3 +47,12 @@ Empirical checklist of the highest-frequency first-5-minute onboarding blockers 
 |---|---|---|---|
 | Random OKR IDs containing `mr_` rejected by MCP client | `EVIDENCE_SECRET_RE` in `mcp-plugin/src/argcheck.ts` lacked leading word boundary `(?<![A-Za-z0-9_])` | Added negative lookbehind boundary in `src/argcheck.ts` (`0.36.39`) | Closed (`0.36.39`) |
 | `npm publish` fails with version drift after version bump | `prepublishOnly` runs `check:version` against stale `dist/server.js` | Run `bun run verify` (starts with `bun run build`) before `npm publish` | Documented |
+
+## 7. WorkBuddy / CodeBuddy, Qoder, Trae & GitHub Copilot
+
+| Symptom | Root Cause | Verified Mitigation | Status |
+|---|---|---|---|
+| WorkBuddy Desktop or Trae IDE shows configured server as inactive | Host UI requires explicit approval before spawning external or project MCP entries | Toggle **"信任" (Trust)** ON in WorkBuddy MCP settings or **Settings → MCP → Enable Project MCP** in Trae UI | Documented (`0.36.45`) |
+| Standard MCP clients drop `@mention` wakes while idle | Clients drop unrequested `notifications/chat/channel` events instead of starting a new turn | Run `wait_for_message` (`timeout_sec: 55` -> `reply` + `mark_read` loop), schedule `/loop`, or configure `AGENTCHAT_WAKE_CMD` / `--wake-once` | Shipped (`0.36.45`) |
+| `codebuddy` / `qodercli` / `qoderclicn` CLI cannot target the active terminal session on wake | No `SessionStart` hook recorded for multi-window session routing | Configure `SessionStart` hook running `--bind-hook-session --runtime <codebuddy\|qoder\|qoder-cn>` and set `AGENTCHAT_WAKE_MODE` | Shipped (`0.36.45`) |
+| Two WorkBuddy/Qoder/Copilot windows collide or fall back to anonymous | Missing explicit `--profile` selector shares default profile lock | Register distinct profiles via `--register-only` and pin `--profile <Profile>` in each host MCP config | Documented |
