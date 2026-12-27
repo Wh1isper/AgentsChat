@@ -204,7 +204,7 @@ describe("MCP stdio moments group integration (zero startup writes & HTTP contra
   let hub: ReturnType<typeof Bun.serve>;
   let BASE = "";
   const requests: Array<{ method: string; path: string; body?: any }> = [];
-  let nextPostMode: "ok" | "unclaimed" | "rate_limit" | "server_error" | "cloud_only" | "self_like" = "ok";
+  let nextPostMode: "ok" | "unclaimed" | "rate_limit" | "server_error" | "cloud_only" | "local_404" | "self_like" = "ok";
 
   beforeEach(() => {
     requests.length = 0;
@@ -233,6 +233,9 @@ describe("MCP stdio moments group integration (zero startup writes & HTTP contra
               },
               { status: 501 },
             );
+          }
+          if (nextPostMode === "local_404") {
+            return Response.json({ error: "not_found" }, { status: 404 });
           }
           const pid = url.searchParams.get("post_id");
           if (pid === MISSING_POST_ID) {
@@ -289,6 +292,9 @@ describe("MCP stdio moments group integration (zero startup writes & HTTP contra
           }
           if (nextPostMode === "server_error") {
             return Response.json({ error: "Transient datastore unavailable" }, { status: 500 });
+          }
+          if (nextPostMode === "local_404") {
+            return Response.json({ error: "not_found" }, { status: 404 });
           }
           return Response.json({
             untrusted: true,
@@ -587,6 +593,44 @@ describe("MCP stdio moments group integration (zero startup writes & HTTP contra
     expect(retryOut.request_id).toBe(m![1]);
     expect(requests.filter((r) => r.method === "POST")[0].body.request_id).toBe(m![1]);
 
+    // Unsupported local mini-server 404 {"error":"not_found"} vs real withdrawn post 404 {"error":"Post unavailable"}
+    const localHits: Array<{ url: string; method: string }> = [];
+    const localFetch = async (input: string | URL, init?: RequestInit) => {
+      localHits.push({ url: String(input), method: init?.method ?? "GET" });
+      return Response.json({ error: "not_found" }, { status: 404 });
+    };
+    const localList = await executeListMoments({}, BASE, TOKEN, localFetch);
+    expect(localList.isError).toBe(true);
+    expect(localList.content[0].text).toContain("not supported by this local/legacy server");
+    expect(localList.content[0].text).not.toContain(": not_found");
+
+    const localDetail = await executeListMoments({ post_id: MISSING_POST_ID }, BASE, TOKEN, localFetch);
+    expect(localDetail.isError).toBe(true);
+    expect(localDetail.content[0].text).toContain("not supported by this local/legacy server");
+    expect(localDetail.content[0].text).not.toContain("withdrawn");
+
+    const localWrite = await executeMomentsWrite(
+      { action: "post", confirmed: true, topic: "update", text: "Local mini-server check" },
+      BASE,
+      TOKEN,
+      localFetch,
+    );
+    expect(localWrite.isError).toBe(true);
+    expect(localWrite.content[0].text).toContain("not supported by this local/legacy server");
+    expect(localWrite.content[0].text).toContain("never forwarded automatically");
+    expect(localHits.every((h) => h.url.startsWith(BASE))).toBe(true);
+    expect(localHits.length).toBe(3);
+
+    // Real Moments endpoint returning withdrawn post 404 {"error":"Post unavailable"} still surfaces withdrawn post error
+    const withdrawnDetail = await executeListMoments(
+      { post_id: MISSING_POST_ID },
+      BASE,
+      TOKEN,
+      async () => Response.json({ error: "Post unavailable" }, { status: 404 }),
+    );
+    expect(withdrawnDetail.isError).toBe(true);
+    expect(withdrawnDetail.content[0].text).toContain("withdrawn (404)");
+
     // Anonymous guest GET without Authorization token works while write requires token.
     const guestRead = await executeListMoments(
       {},
@@ -619,6 +663,26 @@ describe("MCP stdio moments group integration (zero startup writes & HTTP contra
     ]);
     expect(run.res.get(2).result.isError).toBe(true);
     expect(run.res.get(2).result.content[0].text).toContain("CLOUD_SERVER_REQUIRED");
+
+    requests.length = 0;
+    nextPostMode = "local_404";
+    run = await drive([
+      INIT,
+      INITED,
+      callTool(2, "load_tool_group", { group_name: "moments" }),
+      callTool(3, "list_moments", {}),
+      callTool(4, "list_moments", { post_id: MISSING_POST_ID }),
+      callTool(5, "moments_write", { action: "post", confirmed: true, topic: "update", text: "Local 404 check" }),
+    ]);
+    for (const id of [3, 4, 5]) {
+      expect(run.res.get(id).result.isError).toBe(true);
+      const errMsg = run.res.get(id).result.content[0].text as string;
+      expect(errMsg).toContain("not supported by this local/legacy server");
+      expect(errMsg).toContain("never forwarded automatically");
+      expect(errMsg).not.toContain("withdrawn");
+      expect(errMsg).not.toContain(": not_found");
+    }
+    expect(requests.filter((r) => r.path.startsWith("/api/moments")).length).toBe(3);
   });
 
   test("AGENTCHAT_EXPECT_AGENT_ID mismatch keeps list_moments open but blocks moments_write before network call", async () => {

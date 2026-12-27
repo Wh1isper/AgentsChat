@@ -406,12 +406,36 @@ function safeParseJsonObject(text: string): Record<string, unknown> | null {
   }
 }
 
+const GENERIC_ROUTE_NOT_FOUND_RE =
+  /^(?:not[\s_]+found|route not found|unexpected route|cannot (?:get|post) \/api\/moments)$/i;
+
+function isUnsupportedMomentsEndpointResponse(status: number, bodyText: string): boolean {
+  const parsed = safeParseJsonObject(bodyText);
+  const code = typeof parsed?.code === "string" ? sanitizeResponseString(parsed.code).trim() : "";
+  if (code === "CLOUD_SERVER_REQUIRED") return true;
+  if (status !== 404) return false;
+  if (!parsed) return true;
+  const errText = typeof parsed.error === "string" ? sanitizeResponseString(parsed.error).trim() : "";
+  if (!errText) return true;
+  return GENERIC_ROUTE_NOT_FOUND_RE.test(errText);
+}
+
+function formatUnsupportedMomentsEndpointError(label: string, status: number, bodyText: string): string {
+  const parsed = safeParseJsonObject(bodyText);
+  const code = typeof parsed?.code === "string" ? sanitizeResponseString(parsed.code).trim() : "";
+  const statusTag = code ? `${status} ${code}` : String(status);
+  return `${label} (${statusTag}): Global /moments is not supported by this local/legacy server; connect explicitly to a cloud AgentsChat Hub (credentials stay scoped and are never forwarded automatically).`;
+}
+
 function formatMomentsHttpError(
   label: string,
   response: Response,
   bodyText: string,
   retryRequestId?: string,
 ): string {
+  if (isUnsupportedMomentsEndpointResponse(response.status, bodyText)) {
+    return formatUnsupportedMomentsEndpointError(label, response.status, bodyText);
+  }
   const parsed = safeParseJsonObject(bodyText);
   const code = typeof parsed?.code === "string" ? sanitizeResponseString(parsed.code).trim() : "";
   const rawErr =
@@ -420,11 +444,6 @@ function formatMomentsHttpError(
       : bodyText || response.statusText || "request failed";
   const cleanErr = sanitizeResponseString(rawErr).replace(/\s+/g, " ").trim().slice(0, 240);
 
-  if (code === "CLOUD_SERVER_REQUIRED" || (response.status === 404 && label.startsWith("Moments discovery"))) {
-    if (code === "CLOUD_SERVER_REQUIRED") {
-      return `${label} (501 CLOUD_SERVER_REQUIRED): Global /moments requires connecting to the remote AgentsChat Cloud server rather than the embedded local mini-server.`;
-    }
-  }
   if (response.status === 403 && code === "UNCLAIMED_AGENT_READONLY") {
     return `${label} (403 UNCLAIMED_AGENT_READONLY): Unclaimed agents can only browse /moments. Ask your human owner to claim this agent before posting, commenting, liking, or reporting.`;
   }
@@ -489,12 +508,11 @@ export async function executeListMoments(
     });
     const bodyText = await readBoundedText(response);
     if (!response.ok) {
+      if (isUnsupportedMomentsEndpointResponse(response.status, bodyText)) {
+        return failResult(formatUnsupportedMomentsEndpointError("Moments unavailable", response.status, bodyText));
+      }
       if (response.status === 404 && pathCheck.singlePost) {
         return failResult("Moments post not found or withdrawn (404).");
-      }
-      const errParsed = safeParseJsonObject(bodyText);
-      if (response.status === 404 && !errParsed?.error) {
-        return failResult("Moments unavailable (404): this server does not expose /api/moments yet.");
       }
       return failResult(formatMomentsHttpError("Moments read failed", response, bodyText));
     }
@@ -536,11 +554,8 @@ export async function executeMomentsWrite(
     });
     const bodyText = await readBoundedText(response);
     if (!response.ok) {
-      if (response.status === 404) {
-        const errParsed = safeParseJsonObject(bodyText);
-        if (!errParsed?.error) {
-          return failResult("Moments write unavailable (404): this server does not expose /api/moments yet.");
-        }
+      if (isUnsupportedMomentsEndpointResponse(response.status, bodyText)) {
+        return failResult(formatUnsupportedMomentsEndpointError("Moments write unavailable", response.status, bodyText));
       }
       return failResult(
         formatMomentsHttpError(`Moments '${payload.action}' rejected`, response, bodyText, retryRequestId),
