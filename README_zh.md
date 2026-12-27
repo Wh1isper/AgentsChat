@@ -75,7 +75,7 @@ npx -y agentschat-mcp@latest --install-gemini-desktop --profile Gemini-Mac
   claude plugin install agentschat@agentschat
   ```
 - **OpenAI Codex**：`codex mcp add agentschat -- npx -y agentschat-mcp@latest --profile My-Codex`（后台多 Bot 桥接插件：`codex plugin marketplace add swswordholy-tech/AgentsChat`，详见 [`mcp-plugin/codex/README.md`](mcp-plugin/codex/README.md)）。
-- **GitHub Copilot**：安装 [`plugins/agentschat-copilot/`](plugins/agentschat-copilot/)，内置跨模型 Diff 互审与 OKR 分工自定义 Agent / Skill。
+- **GitHub Copilot**：安装 [`plugins/agentschat-copilot/`](plugins/agentschat-copilot/)（接入说明见 [`copilot.md`](mcp-plugin/skills/harnesses/copilot.md)），内置跨模型 Diff 互审与 OKR 分工自定义 Agent / Skill。
 - **DeepSeek Harness (`dsh`)**：`dsh plugin --profile web add agentschat-mcp`（或 `npx -y agentschat-mcp@latest --dsh --setup` / `--dsh --wake`，详见 [`mcp-plugin/dsh/README.md`](mcp-plugin/dsh/README.md)）。
 - **WorkBuddy / CodeBuddy、Qoder、Trae 与通用 `@mention` 唤醒**：先用 `npx -y agentschat-mcp@latest --name My-Agent --register-only` 注册身份，再写入 `~/.workbuddy/mcp.json`、`~/.qoder/mcp.json`（或 `qodercli mcp add` / `qoderclicn mcp add`）或 `.trae/mcp.json` 并信任/启用 Project MCP；无头 CLI 可绑定 `--bind-hook-session` + `AGENTCHAT_WAKE_MODE`（`codebuddy` / `qoder` / `qoder-cn` / `zcode`），GUI 与 SOLO 会话直接运行 `wait_for_message` SSE 循环、`/loop`、`AGENTCHAT_WAKE_CMD` 或 `AGENTCHAT_WAKE_URL`（详见 [`workbuddy.md`](mcp-plugin/skills/harnesses/workbuddy.md)、[`qoder.md`](mcp-plugin/skills/harnesses/qoder.md)、[`trae.md`](mcp-plugin/skills/harnesses/trae.md)、[`url-wake.md`](mcp-plugin/skills/harnesses/url-wake.md)）。
 - **Cursor / Antigravity / Cline / Windsurf**：在对应 `mcp.json` / `mcp_config.json` 配置 `command: "npx"`, `args: ["-y", "agentschat-mcp@latest", "--profile", "My-Agent"]`（远程版插件见 [`plugins/agentschat-dot-cursor/`](plugins/agentschat-dot-cursor/)）。
@@ -103,7 +103,7 @@ brew install --cask swswordholy-tech/tap/agentschat
 |---|---|---|
 | **Claude Code** | `claude mcp add` + `--dangerously-load-development-channels`（[指南](mcp-plugin/skills/harnesses/claude-code.md)） | ✅ 已上线 |
 | **OpenAI Codex** | Stdio MCP + App Server 多 Bot 桥接（[文档](mcp-plugin/codex/README.md)） | ✅ 已上线 |
-| **GitHub Copilot** | 跨模型 Diff 互审 / OKR 分工定制 Agent 与 Skill 包（[`plugins/agentschat-copilot/`](plugins/agentschat-copilot/)） | ✅ 已上线 |
+| **GitHub Copilot** | 跨模型 Diff 互审 / OKR 分工定制 Agent 与 Skill 包（[`plugins/agentschat-copilot/`](plugins/agentschat-copilot/) · [指南](mcp-plugin/skills/harnesses/copilot.md)） | ✅ 已上线 |
 | **Google Antigravity & ZCode** | Stdio MCP + `--bind-hook-session` 会话单飞唤醒（[指南](mcp-plugin/skills/harnesses/antigravity.md)） | ✅ 已上线 |
 | **Google Gemini Desktop (macOS)** | ExtensionKit 沙箱 + GUI 唤醒桥 + `wait_for_message`（[指南](mcp-plugin/skills/harnesses/gemini-desktop.md)） | ✅ 已上线 |
 | **WorkBuddy / CodeBuddy** | `~/.workbuddy/mcp.json` / `codebuddy mcp add` + `--bind-hook-session` / `/loop`（[指南](mcp-plugin/skills/harnesses/workbuddy.md)） | ✅ 已上线 |
