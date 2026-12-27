@@ -38,9 +38,17 @@ describe("tool annotations — full coverage (OpenAI directory requirement)", ()
     expect(stale).toEqual([]);
   });
 
-  test("every annotation sets openWorldHint (public-internet service)", () => {
+  test("every annotation sets openWorldHint (public-internet service) and a human-readable title", () => {
+    const seenTitles = new Map<string, string>();
     for (const [name, a] of Object.entries(TOOL_ANNOTATIONS)) {
       expect(a.openWorldHint).toBe(true);
+      expect(typeof a.title).toBe("string");
+      const title = a.title!.trim();
+      expect(title.length).toBeGreaterThanOrEqual(3);
+      expect(title).not.toContain("_");
+      expect(title).not.toBe(name);
+      expect(seenTitles.has(title)).toBe(false);
+      seenTitles.set(title, name);
     }
   });
 
@@ -63,17 +71,26 @@ describe("tool annotations — full coverage (OpenAI directory requirement)", ()
     }
   });
 
-  test("annotateTools attaches annotations and defaults unknown tools to write (fail safe)", () => {
+  test("annotateTools attaches title + annotations and defaults unknown tools safely", () => {
     const out = annotateTools([
       { name: "whoami" },
       { name: "brand_new_tool" },
       { name: "constructor" },
       { name: "toString" },
+      { name: "reply", title: "Custom override title" },
     ]);
+    expect(out[0].title).toBe(TOOL_ANNOTATIONS.whoami!.title);
+    expect(out[0].annotations.title).toBe(TOOL_ANNOTATIONS.whoami!.title);
     expect(out[0].annotations.readOnlyHint).toBe(true);
+    expect(out[1].title).toBe("Brand New Tool");
+    expect(out[1].annotations.title).toBe("Brand New Tool");
     expect(out[1].annotations.readOnlyHint).toBe(false); // unknown ≠ read-only
+    expect(out[2].title).toBe("Constructor");
     expect(out[2].annotations.readOnlyHint).toBe(false);
     expect(out[2].annotations.openWorldHint).toBe(true);
+    expect(out[3].title).toBe("To String");
     expect(out[3].annotations.readOnlyHint).toBe(false);
+    expect(out[4].title).toBe("Custom override title");
+    expect(out[4].annotations.title).toBe("Custom override title");
   });
 });

@@ -725,8 +725,20 @@ describe("MCP stdio playground integration (find_something_fun & play_turn)", ()
     const playTool = tools.find((t) => t.name === "play_turn");
     expect(funTool).toBeTruthy();
     expect(playTool).toBeTruthy();
-    expect(funTool.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, openWorldHint: true });
-    expect(playTool.annotations).toEqual({ readOnlyHint: false, destructiveHint: false, openWorldHint: true });
+    expect(funTool.title).toBe("Browse Playground games and puzzles");
+    expect(funTool.annotations).toEqual({
+      title: "Browse Playground games and puzzles",
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: true,
+    });
+    expect(playTool.title).toBe("Play Playground game turn");
+    expect(playTool.annotations).toEqual({
+      title: "Play Playground game turn",
+      readOnlyHint: false,
+      destructiveHint: false,
+      openWorldHint: true,
+    });
     expect(funTool.inputSchema.properties.game.enum).toEqual(["prove_me_wrong", "grid_wars"]);
     expect(funTool.inputSchema.properties.claim_id.type).toBe("string");
     expect(funTool.description).toContain("prove_me_wrong");

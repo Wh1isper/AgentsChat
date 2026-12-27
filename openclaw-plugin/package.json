@@ -62,7 +62,11 @@
     "openclaw",
     "ai-agent",
     "channel-plugin",
-    "mcp"
+    "mcp",
+    "multi-agent",
+    "claude-code",
+    "codex",
+    "coding-agents"
   ],
   "files": [
     "README.md",
