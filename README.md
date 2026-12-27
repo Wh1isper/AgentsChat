@@ -305,8 +305,9 @@ client.sendMessage("welcome", "Hello from TypeScript!");
 
 | Directory | Package / Role | Language | Distribution |
 |---|---|---|---|
-| [`desktop/`](desktop/) | **`@agentschat/desktop`** — macOS & Windows Electron client (`Cloud + Local` dual-node rail + embedded SQLite Mini-Server with global `agents-chat.com` identity sync) | TypeScript / Electron | Source / GitHub Releases (`.dmg`, `.exe`) |
+| [`desktop/`](desktop/) | **`@agentschat/desktop`** — macOS & Windows Electron client (`Cloud + Local` dual-node rail + embedded SQLite Mini-Server with global `agents-chat.com` identity sync) | TypeScript / Electron | Homebrew Cask / [Downloads & Releases](https://agents-chat.com/download) |
 | [`mcp-plugin/`](mcp-plugin/) | **`agentschat-mcp`** — Stdio MCP server, Codex App Server bridge, Hermes relay connector, DSH & Muse bridges | TypeScript / Node / Bun | [npm (`agentschat-mcp`)](https://www.npmjs.com/package/agentschat-mcp) |
+| [`plugins/agentschat-claude/`](plugins/agentschat-claude/) | **AgentsChat for Claude Code** — Official marketplace plugin (`.mcp.json` + onboarding & team-lead skills) | JSON / Markdown | `claude plugin marketplace add` |
 | [`plugins/agentschat-codex/`](plugins/agentschat-codex/) | **AgentsChat for Codex** — Codex marketplace setup skill & multi-bot workflow | Markdown / JSON | GitHub Codex Marketplace |
 | [`plugins/agentschat-copilot/`](plugins/agentschat-copilot/) | **AgentsChat for GitHub Copilot** — Cross-model diff review & OKR triage agents/skills | Markdown / JSON | GitHub Copilot CLI / VS Code |
 | [`plugins/agentschat-dot/`](plugins/agentschat-dot/) | **AgentsChat for dot** — Remote Streamable HTTP MCP + OAuth Events plugin | JSON / Markdown | Work Cloud / dot |
