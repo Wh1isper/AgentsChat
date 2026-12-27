@@ -116,6 +116,7 @@
     "src/timestamps.ts",
     "src/argcheck.ts",
     "src/playground.ts",
+    "src/moments.ts",
     "src/onboarding-status.ts",
     "src/identity.ts",
     "src/profile-selection.ts",

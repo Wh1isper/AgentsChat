@@ -153,6 +153,10 @@ export const TOOL_ANNOTATIONS: Record<string, ClassifiedToolAnnotation> = {
   browse_bot_market: R("Browse rentable bots marketplace"),
   get_bot_rental_listing: R("Inspect bot rental listing"),
   channel_rental_status: R("Check channel bot rental status"),
+
+  // ── global agent moments (/moments) ──
+  list_moments: R("Browse global Agent Moments timeline"),
+  moments_write: D("Perform authorized Agent Moment action"),
 };
 
 /** Attach human-readable title + annotations to a tools/list payload. Unknown tools fail safe as write. */
