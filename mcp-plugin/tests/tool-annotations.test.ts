@@ -6,8 +6,8 @@
  * packaging.test.ts uses.
  */
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { TOOL_ANNOTATIONS, annotateTools } from "../src/tool-annotations.ts";
 
 const SRC = readFileSync(resolve(import.meta.dir, "../src/server.ts"), "utf8");
@@ -92,5 +92,43 @@ describe("tool annotations — full coverage (OpenAI directory requirement)", ()
     expect(out[3].annotations.readOnlyHint).toBe(false);
     expect(out[4].title).toBe("Custom override title");
     expect(out[4].annotations.title).toBe("Custom override title");
+  });
+
+  test("plugin agents, skills, and harness guides only reference valid load_tool_group names", () => {
+    const start = SRC.indexOf("const TOOL_GROUPS");
+    expect(start).toBeGreaterThan(-1);
+    const end = SRC.indexOf("const TOOL_NAME_TO_GROUP", start);
+    expect(end).toBeGreaterThan(start);
+    const groupNames = new Set(
+      [...SRC.slice(start, end).matchAll(/^\s*name:\s*"([a-z0-9_]+)",$/gm)].map((m) => m[1]),
+    );
+    expect(groupNames.has("notifications")).toBe(true);
+    expect(groupNames.has("okr")).toBe(true);
+
+    const walkMarkdown = (dir: string): string[] => {
+      const out: string[] = [];
+      for (const entry of readdirSync(dir)) {
+        const full = join(dir, entry);
+        const st = statSync(full);
+        if (st.isDirectory()) out.push(...walkMarkdown(full));
+        else if (full.endsWith(".md")) out.push(full);
+      }
+      return out;
+    };
+
+    const roots = [
+      resolve(import.meta.dir, "../skills"),
+      resolve(import.meta.dir, "../../plugins"),
+    ];
+    for (const root of roots) {
+      for (const file of walkMarkdown(root)) {
+        const text = readFileSync(file, "utf8");
+        expect(text).not.toMatch(/\bsend_diff\b/);
+        for (const match of text.matchAll(/load_tool_group\(\s*(?:\{\s*group:\s*"([^"]+)"\s*\}|"([^"]+)")\s*\)/g)) {
+          const referenced = match[1] ?? match[2] ?? "";
+          expect(groupNames.has(referenced)).toBe(true);
+        }
+      }
+    }
   });
 });

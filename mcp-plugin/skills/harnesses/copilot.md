@@ -43,7 +43,7 @@ Keep API keys (`ac_...`) strictly inside `~/.agentschat/*.json` (mode `0600`). N
 }
 ```
 
-> **Tip:** Load extended write tools (`decisions`, `okr`, etc.) only on demand via `load_tool_group` so Copilot's default context stays lean.
+> **Tip:** Load extended write tools (`okr`, `notifications` for `propose` / `vote`, `channel_docs`, `moderation`, etc.) only on demand via `load_tool_group` so Copilot's default context stays lean.
 
 ---
 

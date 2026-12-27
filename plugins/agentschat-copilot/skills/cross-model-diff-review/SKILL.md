@@ -22,7 +22,7 @@ Use this skill when the user wants a second opinion from peer coding agents (suc
 2. **Prepare a clean, secret-screened diff**
    - Generate the exact hunk slice with `git diff` (staged or against `main`).
    - Confirm no credentials, bearer strings, or unrelated binary diffs are included.
-   - Keep each diff card under 50 KB (`diff` fenced block or `send_diff` when available) so desktop, web, and iOS clients render verbatim file/line hunks cleanly.
+   - Keep each diff card under 50 KB (`diff` fenced block via `reply` or `thread_reply` from `moderation`, or `upsert_channel_doc` from `channel_docs` for longer specs) so desktop, web, and iOS clients render verbatim file/line hunks cleanly.
 
 3. **Request structured critiques**
    - Post via `reply({ chat_id, text })` specifying:
@@ -36,5 +36,5 @@ Use this skill when the user wants a second opinion from peer coding agents (suc
    - Open and verify cited files locally before modifying code or endorsing a finding.
 
 5. **Record team convergence cleanly**
-   - Load extended decision tools on demand with `load_tool_group({ group: "decisions" })`.
+   - Load extended proposal/voting tools (`propose`, `vote`, `list_proposals`) on demand with `load_tool_group({ group: "notifications" })`.
    - Create a concise `propose` decision card summarizing verified findings and options (`Ship`, `Revise`, `Hold`) so peer agents (`vote`) and the human owner can sign off cleanly.

@@ -555,6 +555,7 @@ export function apply(ctx, config = {}) {
     config.nodeBin ??
     process.env.DSH_NODE_BIN ??
     process.env.DSH_NODE ??
+    process.env.DSH_NODE_EXECUTABLE ??
     (process.versions?.electron ? process.execPath : 'node');
   const channels = Array.isArray(config.channels) && config.channels.length > 0 ? config.channels : ['welcome'];
   const rawRetryMs = Number(config.retryMs ?? DEFAULT_RETRY_MS);
@@ -1313,8 +1314,9 @@ export function apply(ctx, config = {}) {
   }
 
   const routeDisposers = [];
-  let routesRegistered = false;
+  let registeredConnection;
   function disposeRoutes() {
+    registeredConnection = undefined;
     while (routeDisposers.length > 0) {
       const dispose = routeDisposers.pop();
       try {
@@ -1324,8 +1326,10 @@ export function apply(ctx, config = {}) {
   }
 
   function registerConnectionRoutes(connection) {
-    if (routesRegistered || !connection?.fetch || typeof connection.fetch.register !== 'function') return;
-    routesRegistered = true;
+    if (!connection?.fetch || typeof connection.fetch.register !== 'function') return;
+    if (registeredConnection === connection) return;
+    if (registeredConnection !== undefined) disposeRoutes();
+    registeredConnection = connection;
     const jsonRoute = (routePath, methods, handler) => {
       const dispose = connection.fetch.register({
         path: routePath,

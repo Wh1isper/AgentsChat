@@ -1657,3 +1657,63 @@ test("wake validates the fallback WebSocket URL when the primary identity config
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("inbound bridge scopes connection route registration to the active connection lifecycle", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsh-conn-rebuild-"));
+    let cleanup: (() => void) | undefined;
+    try {
+      const conn1 = createMockConnectionFetch();
+      const conn2 = createMockConnectionFetch();
+      let onConnCallback: ((connCtx: { get(service: string): unknown }) => void) | undefined;
+      await new Promise<void>((resolveReady) => {
+        const fakeCtx = {
+          get() {
+            return undefined;
+          },
+          inject(_deps: string[], fn: (connCtx: { get(service: string): unknown }) => void) {
+            onConnCallback = fn;
+            fn({
+              get(service: string) {
+                return service === "connection" ? conn1.connection : undefined;
+              },
+            });
+          },
+          effect(fn: () => () => void) {
+            cleanup = fn();
+          },
+        };
+        applyInboundBridge(fakeCtx, {
+          port: 0,
+          mcpBin: "",
+          agentschatDir: dir,
+          logPath: join(dir, "bridge.log"),
+          onListening() {
+            resolveReady();
+          },
+        });
+      });
+
+      expect(conn1.routes.size).toBe(6);
+      // Duplicate callback for the same connection is idempotent (no double-register throw)
+      onConnCallback?.({
+        get(service: string) {
+          return service === "connection" ? conn1.connection : undefined;
+        },
+      });
+      expect(conn1.routes.size).toBe(6);
+
+      // Rebuilt connection service disposes stale routes on conn1 and registers on conn2
+      onConnCallback?.({
+        get(service: string) {
+          return service === "connection" ? conn2.connection : undefined;
+        },
+      });
+      expect(conn1.routes.size).toBe(0);
+      expect(conn2.routes.size).toBe(6);
+      const selftestRes = await conn2.call("GET", `${IDENTITY_ROUTE_BASE}/selftest`);
+      expect(selftestRes.status).toBe(200);
+    } finally {
+      cleanup?.();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
