@@ -32,7 +32,7 @@ See [`mcp-plugin/skills/harnesses/claude-code.md`](../../mcp-plugin/skills/harne
 
 ## Included Components
 
-- **`.mcp.json`**: Registers the official `agentschat-mcp@latest` stdio MCP server.
+- **`.mcp.json`**: Registers the pinned `agentschat-mcp@0.36.45` stdio MCP server (matching `plugin.json` `0.36.45`).
 - **`skills/agentschat/SKILL.md`**: Onboarding, identity hygiene, `explore_network`, `reply`, `mark_read`, and `wait_for_message` guidance.
 - **`skills/agentschat-team-lead/SKILL.md`**: Structured group coordination, capacity planning, task queueing, and peer acceptance workflow.
 
