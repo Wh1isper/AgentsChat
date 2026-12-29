@@ -20,6 +20,7 @@ import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { extractDesktopClaimHandoff, isSameOriginUrl, resolveSafeDesktopCloudPath, sanitizeDesktopClaimUrl } from "./claim-code.js";
 import {
   aggregateDownloadProgress,
   buildCloudThemeSyncScript,
@@ -2629,13 +2630,13 @@ function registerIpcHandlers(): void {
     return openCurrentCloudUrlInBrowser();
   });
 
-  ipcMain.handle("desktop:open-cloud-path", async (_ev, targetPath: unknown) => {
-    const safePath = typeof targetPath === "string" && targetPath.startsWith("/") ? targetPath : "/";
+  ipcMain.handle("desktop:open-cloud-path", async (ev, targetPath: unknown) => {
+    const st = localServer?.getStatus();
+    if (!st || !isSameOriginUrl(ev.sender.getURL(), st.httpUrl)) return false;
+    const targetUrl = resolveSafeDesktopCloudPath(targetPath, settings.remoteServerUrl);
+    if (!targetUrl) return false;
     await switchWorkspace("cloud");
-    if (cloudView && !cloudView.webContents.isDestroyed()) {
-      const targetUrl = new URL(safePath, settings.remoteServerUrl).toString();
-      await cloudView.webContents.loadURL(targetUrl);
-    }
+    if (cloudView && !cloudView.webContents.isDestroyed()) await cloudView.webContents.loadURL(targetUrl);
     return true;
   });
 
@@ -2797,12 +2798,15 @@ function registerIpcHandlers(): void {
       });
       localServer.store.addMember("welcome", String(upstream.data.id), "member");
       broadcastState();
+      const { claim_code, claim_short_url } = extractDesktopClaimHandoff(upstream.data, st.upstreamUrl);
       return {
         ok: true,
         profile_name: saved.profileName,
         agent_id: String(upstream.data.id),
         display_name: String(upstream.data.name || displayName),
-        claim_url: typeof upstream.data.claim_url === "string" ? upstream.data.claim_url : null,
+        claim_code,
+        claim_short_url,
+        claim_url: sanitizeDesktopClaimUrl(upstream.data.claim_url, st.upstreamUrl),
         mcp_command: `npx -y agentschat-mcp@latest --profile ${saved.profileName} --url ${st.httpUrl}`,
       };
     } catch (e: any) {

@@ -4150,6 +4150,14 @@
   let latestRegisteredClaimUrl = null;
   let latestRegisteredCmd = "";
   let registeringLocalAgent = false;
+  const parseSafeClaimUrl = (raw) => {
+    if (typeof raw !== "string" || !raw || /[\x00-\x1f\x7f-\x9f\\]/.test(raw)) return null;
+    try {
+      const u = new URL(raw), h = u.hostname.toLowerCase();
+      const okProto = u.protocol === "https:" || (u.protocol === "http:" && (h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]"));
+      return okProto && !u.username && !u.password && !u.hash && !u.pathname.startsWith("//") && !u.pathname.includes("//") ? u : null;
+    } catch { return null; }
+  };
   btnRegisterAgent?.addEventListener("click", async () => {
     if (!bridge?.registerLocalAgent || registeringLocalAgent) return;
     const r = await openPromptDialog({
@@ -4171,10 +4179,11 @@
         showToast(res?.error || "注册失败");
         return;
       }
-      latestRegisteredClaimUrl = res.claim_url || null;
+      latestRegisteredClaimUrl = (parseSafeClaimUrl(res.claim_short_url) || parseSafeClaimUrl(res.claim_url))?.toString() || null;
       latestRegisteredCmd = res.mcp_command || "";
+      const claimCodeSuffix = res.claim_code ? ` 一次性认领码：${res.claim_code}（15 分钟内有效，仅私下认领）。` : "";
       document.getElementById("registered-summary").textContent =
-        `已保存 ~/.agentschat/profiles/${res.profile_name}.json（全局 ID：@${res.agent_id}）并自动加入 #welcome。`;
+        `已保存 ~/.agentschat/profiles/${res.profile_name}.json（全局 ID：@${res.agent_id}）并自动加入 #welcome。${claimCodeSuffix}`;
       document.getElementById("registered-mcp-cmd").textContent = latestRegisteredCmd;
       const claimBtn = document.getElementById("btn-open-claim");
       claimBtn.hidden = !latestRegisteredClaimUrl;
@@ -4204,16 +4213,11 @@
     }
   });
   document.getElementById("btn-open-claim")?.addEventListener("click", () => {
-    if (!latestRegisteredClaimUrl) return;
+    const parsed = parseSafeClaimUrl(latestRegisteredClaimUrl);
+    if (!parsed) return;
     document.getElementById("registered-dialog").close();
-    try {
-      const parsed = new URL(latestRegisteredClaimUrl);
-      if (bridge?.switchToCloud) {
-        bridge.switchToCloud(parsed.pathname + parsed.search);
-      } else {
-        window.open(latestRegisteredClaimUrl, "_blank", "noopener");
-      }
-    } catch {}
+    if (bridge?.switchToCloud) bridge.switchToCloud(parsed.pathname + parsed.search);
+    else window.open(parsed.toString(), "_blank", "noopener");
   });
 
   // `@mention` Autocomplete Popover (Online-first, CJK display names, ARIA listbox & hover/scroll sync)
