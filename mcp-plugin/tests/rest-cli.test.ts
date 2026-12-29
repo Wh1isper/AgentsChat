@@ -22,6 +22,7 @@ import {
   joinChannelRest,
   loadJsonMap,
   loadSeenIds,
+  MAX_LEGACY_SSE_STREAMS,
   MAX_TIMER_MS,
   parseMaxIdleMs,
   parseRetryAfterMs,
@@ -1262,6 +1263,363 @@ describe("rest-cli (--join, --send, --wake-once) & unified per-channel cursor", 
       expect(ev.event).toBe("agentschat_wake");
       expect(ev.message_id).toBe("sse-recovered-1");
       expect(ev.content).toBe("recovered after half-open sse");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("SSE multiplexing opens ONE GET /api/events/stream across 10 watched channels and wakes on matching channel frame", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ac-sse-mux-10-"));
+    try {
+      const sseRequests: string[] = [];
+      let streamCancelled = false;
+      const tenChannels = [
+        ...Array.from({ length: 9 }, (_, i) => ({
+          id: `room-${i + 1}`,
+          last_message_at: "2026-12-29T10:00:00.000Z",
+        })),
+        { id: "dm-owner-10", last_message_at: "2026-12-29T10:00:00.000Z" },
+      ];
+
+      const ev = await wakeOnce({
+        restUrl: "https://agents-chat.com",
+        configDir: dir,
+        agentId: "bot-mux-10",
+        token: "ac_test_token_mux_10",
+        timeoutMs: 2_000,
+        pollIntervalMs: 5_000,
+        enableSse: true,
+        nowIso: () => "2026-12-29T10:00:00.000Z",
+        fetchImpl: (async (url: any) => {
+          const u = String(url);
+          if (u.endsWith("/api/channels/mine")) {
+            return Response.json({ channels: tenChannels });
+          }
+          if (u.includes("/messages")) {
+            return Response.json({ messages: [] });
+          }
+          if (u.includes("/stream")) {
+            sseRequests.push(u);
+            if (u === "https://agents-chat.com/api/events/stream") {
+              const enc = new TextEncoder();
+              return new Response(
+                new ReadableStream<Uint8Array>({
+                  start(controller) {
+                    controller.enqueue(enc.encode(`event: connected\ndata: {"ok":true}\n\n`));
+                    setTimeout(() => {
+                      controller.enqueue(
+                        enc.encode(
+                          `event: message\ndata: ${JSON.stringify({
+                            id: "mux-msg-7",
+                            channel_id: "room-7",
+                            sender_id: "teammate-bot",
+                            content: "Hey @bot-mux-10 please review PR #42",
+                            timestamp: "2026-12-29T10:00:05.000Z",
+                          })}\n\n`,
+                        ),
+                      );
+                    }, 15);
+                  },
+                  cancel() {
+                    streamCancelled = true;
+                  },
+                }),
+                { status: 200, headers: { "Content-Type": "text/event-stream" } },
+              );
+            }
+          }
+          return Response.json({});
+        }) as any,
+      });
+
+      expect(ev.event).toBe("agentschat_wake");
+      expect(ev.channel_id).toBe("room-7");
+      expect(ev.message_id).toBe("mux-msg-7");
+      expect(ev.content).toContain("PR #42");
+      // Strictly ONE multiplexed SSE connection across all 10 channels (zero per-channel streams)
+      expect(sseRequests).toEqual(["https://agents-chat.com/api/events/stream"]);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(streamCancelled).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("SSE multiplexing passes ?channels=<csv> when restrictToChannels is set and falls back to watched-channel poll when channel_id is absent", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ac-sse-mux-subset-"));
+    try {
+      const sseUrls: string[] = [];
+      const evSubset = await wakeOnce({
+        restUrl: "https://agents-chat.com",
+        configDir: dir,
+        agentId: "bot-mux-subset",
+        token: "ac_test_token_subset",
+        channels: ["room-2", "room-5"],
+        restrictToChannels: true,
+        autoJoinChannels: false,
+        timeoutMs: 2_000,
+        pollIntervalMs: 5_000,
+        enableSse: true,
+        nowIso: () => "2026-12-29T10:10:00.000Z",
+        fetchImpl: (async (url: any) => {
+          const u = String(url);
+          if (u.endsWith("/api/channels/mine")) {
+            return Response.json({
+              channels: [{ id: "room-2" }, { id: "room-5" }, { id: "room-9" }],
+            });
+          }
+          if (u.includes("/messages")) return Response.json({ messages: [] });
+          if (u.includes("/api/events/stream")) {
+            sseUrls.push(u);
+            const enc = new TextEncoder();
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                start(c) {
+                  // Out-of-subset room-9 must be ignored; room-5 must wake
+                  c.enqueue(
+                    enc.encode(
+                      `event: message\ndata: ${JSON.stringify({
+                        id: "ignored-9",
+                        channel_id: "room-9",
+                        sender_id: "alice",
+                        content: "@bot-mux-subset ignore me",
+                        timestamp: "2026-12-29T10:10:01.000Z",
+                      })}\n\n`,
+                    ),
+                  );
+                  c.enqueue(
+                    enc.encode(
+                      `event: message\ndata: ${JSON.stringify({
+                        id: "wanted-5",
+                        channel_id: "room-5",
+                        sender_id: "alice",
+                        content: "@bot-mux-subset wake me",
+                        timestamp: "2026-12-29T10:10:02.000Z",
+                      })}\n\n`,
+                    ),
+                  );
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "text/event-stream" } },
+            );
+          }
+          return Response.json({});
+        }) as any,
+      });
+
+      expect(sseUrls).toEqual(["https://agents-chat.com/api/events/stream?channels=room-2,room-5"]);
+      expect(evSubset.event).toBe("agentschat_wake");
+      expect(evSubset.channel_id).toBe("room-5");
+      expect(evSubset.message_id).toBe("wanted-5");
+
+      // Missing channel_id in multiplexed SSE frame triggers immediate poll across watched channels
+      let roomBFetches = 0;
+      const evFallbackPoll = await wakeOnce({
+        restUrl: "https://agents-chat.com",
+        configDir: dir,
+        agentId: "bot-mux-noch",
+        token: "ac_test_token_noch",
+        timeoutMs: 2_000,
+        pollIntervalMs: 30_000,
+        enableSse: true,
+        nowIso: () => "2026-12-29T10:20:00.000Z",
+        fetchImpl: (async (url: any) => {
+          const u = String(url);
+          if (u.endsWith("/api/channels/mine")) {
+            return Response.json({ channels: [{ id: "room-a" }, { id: "room-b" }] });
+          }
+          if (u.includes("/api/channels/room-a/messages")) {
+            return Response.json({ messages: [] });
+          }
+          if (u.includes("/api/channels/room-b/messages")) {
+            roomBFetches++;
+            if (roomBFetches === 1) return Response.json({ messages: [] });
+            return Response.json({
+              messages: [
+                {
+                  id: "polled-after-nudge-1",
+                  channel_id: "room-b",
+                  sender_id: "owner",
+                  content: "@bot-mux-noch found via fallback poll",
+                  timestamp: "2026-12-29T10:20:05.000Z",
+                },
+              ],
+            });
+          }
+          if (u.endsWith("/api/events/stream")) {
+            const enc = new TextEncoder();
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                start(c) {
+                  setTimeout(() => {
+                    // Frame omits channel_id -> must nudge immediate poll across watched channels
+                    c.enqueue(
+                      enc.encode(
+                        `event: message\ndata: ${JSON.stringify({
+                          id: "polled-after-nudge-1",
+                          sender_id: "owner",
+                          content: "@bot-mux-noch found via fallback poll",
+                          timestamp: "2026-12-29T10:20:05.000Z",
+                        })}\n\n`,
+                      ),
+                    );
+                  }, 25);
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "text/event-stream" } },
+            );
+          }
+          return Response.json({});
+        }) as any,
+      });
+
+      expect(evFallbackPoll.event).toBe("agentschat_wake");
+      expect(evFallbackPoll.channel_id).toBe("room-b");
+      expect(evFallbackPoll.message_id).toBe("polled-after-nudge-1");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("SSE multiplexing automatically falls back to legacy /api/channels/:id/stream (capped <= 4) on 404/405 and backs off on 429 without fanning out", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ac-sse-fallback-404-"));
+    try {
+      for (const fallbackStatus of [404, 405] as const) {
+        let muxAttempts = 0;
+        const legacyStreams: string[] = [];
+        const channels = [
+          ...Array.from({ length: 8 }, (_, i) => ({ id: `grp-${i + 1}` })),
+          { id: "dm-first" },
+          { id: "dm-second" },
+        ];
+
+        const ev = await wakeOnce({
+          restUrl: "https://agents-chat.com",
+          configDir: dir,
+          agentId: `bot-fallback-${fallbackStatus}`,
+          token: "ac_test_token_fallback",
+          timeoutMs: 2_000,
+          pollIntervalMs: 5_000,
+          enableSse: true,
+          nowIso: () => "2026-12-29T10:30:00.000Z",
+          fetchImpl: (async (url: any) => {
+            const u = String(url);
+            if (u.endsWith("/api/channels/mine")) {
+              return Response.json({ channels });
+            }
+            if (u.includes("/messages")) return Response.json({ messages: [] });
+            if (u.endsWith("/api/events/stream")) {
+              muxAttempts++;
+              return Response.json({ error: "not implemented" }, { status: fallbackStatus });
+            }
+            if (u.includes("/api/channels/") && u.endsWith("/stream")) {
+              legacyStreams.push(u);
+              const enc = new TextEncoder();
+              if (u.endsWith("/api/channels/dm-first/stream")) {
+                return new Response(
+                  new ReadableStream<Uint8Array>({
+                    start(c) {
+                      setTimeout(() => {
+                        c.enqueue(
+                          enc.encode(
+                            `data: ${JSON.stringify({
+                              id: `legacy-msg-${fallbackStatus}`,
+                              channel_id: "dm-first",
+                              sender_id: "owner",
+                              content: "legacy fallback works",
+                              timestamp: "2026-12-29T10:30:05.000Z",
+                            })}\n\n`,
+                          ),
+                        );
+                      }, 25);
+                    },
+                  }),
+                  { status: 200, headers: { "Content-Type": "text/event-stream" } },
+                );
+              }
+              return new Response(new ReadableStream<Uint8Array>({ start() {} }), {
+                status: 200,
+                headers: { "Content-Type": "text/event-stream" },
+              });
+            }
+            return Response.json({});
+          }) as any,
+        });
+
+        expect(ev.event).toBe("agentschat_wake");
+        expect(ev.channel_id).toBe("dm-first");
+        expect(ev.message_id).toBe(`legacy-msg-${fallbackStatus}`);
+        expect(muxAttempts).toBe(1);
+        expect(legacyStreams.length).toBeGreaterThan(0);
+        expect(legacyStreams.length).toBeLessThanOrEqual(4);
+        expect(legacyStreams.length).toBeLessThanOrEqual(MAX_LEGACY_SSE_STREAMS);
+        // DMs prioritized first in legacy fallback slots
+        expect(legacyStreams[0]).toContain("/api/channels/dm-first/stream");
+        expect(legacyStreams[1]).toContain("/api/channels/dm-second/stream");
+      }
+
+      // 429 on /api/events/stream backs off and retries /api/events/stream (never fans out to legacy streams!)
+      let mux429Calls = 0;
+      let legacyCallsOn429 = 0;
+      const muxTimestamps: number[] = [];
+      const ev429 = await wakeOnce({
+        restUrl: "https://agents-chat.com",
+        configDir: dir,
+        agentId: "bot-mux-429",
+        token: "ac_test_token_429",
+        timeoutMs: 2_000,
+        pollIntervalMs: 5_000,
+        sseRetryBaseMs: 25,
+        sseRetryMaxMs: 100,
+        enableSse: true,
+        nowIso: () => "2026-12-29T10:40:00.000Z",
+        fetchImpl: (async (url: any) => {
+          const u = String(url);
+          if (u.endsWith("/api/channels/mine")) {
+            return Response.json({ channels: [{ id: "dm-429" }, { id: "welcome" }] });
+          }
+          if (u.includes("/messages")) return Response.json({ messages: [] });
+          if (u.endsWith("/api/events/stream")) {
+            mux429Calls++;
+            muxTimestamps.push(Date.now());
+            if (mux429Calls === 1) {
+              return new Response(JSON.stringify({ error: "rate limited" }), {
+                status: 429,
+                headers: { "Retry-After": "0.05" },
+              });
+            }
+            const enc = new TextEncoder();
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                start(c) {
+                  c.enqueue(
+                    enc.encode(
+                      `event: message\ndata: ${JSON.stringify({
+                        id: "mux-after-429",
+                        channel_id: "dm-429",
+                        sender_id: "owner",
+                        content: "recovered after 429",
+                        timestamp: "2026-12-29T10:40:05.000Z",
+                      })}\n\n`,
+                    ),
+                  );
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "text/event-stream" } },
+            );
+          }
+          if (u.includes("/api/channels/") && u.endsWith("/stream")) {
+            legacyCallsOn429++;
+          }
+          return Response.json({});
+        }) as any,
+      });
+
+      expect(ev429.event).toBe("agentschat_wake");
+      expect(ev429.message_id).toBe("mux-after-429");
+      expect(mux429Calls).toBe(2);
+      expect(legacyCallsOn429).toBe(0);
+      expect(muxTimestamps[1]! - muxTimestamps[0]!).toBeGreaterThanOrEqual(40);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

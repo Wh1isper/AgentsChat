@@ -2160,6 +2160,7 @@ var RESERVED_SIDECAR_STEMS = new Set([
   "agy-session-binds.meta",
   "agy-session-binds_meta",
   "identity-guard",
+  "setup-guard",
   "cursor",
   "read-cursors",
   "mention-timestamps",
@@ -4195,6 +4196,7 @@ var NON_PROFILE_JSON_FILES = new Set([
   "grok-binds.meta.json",
   "grok-binds_meta.json",
   "identity-guard.json",
+  "setup-guard.json",
   "cursor.json",
   "read-cursors.json",
   "mention-timestamps.json",
@@ -5330,7 +5332,8 @@ var CURSOR_INIT_KEY = "__init_ts__";
 var CURSOR_LAST_ACTIVE_KEY = "__last_active_ts__";
 var CURSOR_MAX_IDLE_KEY = "__max_idle_ms__";
 var DEFAULT_MAX_IDLE_MS = 0;
-var MAX_SSE_STREAMS = 3;
+var MAX_LEGACY_SSE_STREAMS = 3;
+var MAX_SSE_STREAMS = MAX_LEGACY_SSE_STREAMS;
 var SSE_RETRY_BASE_MS = 2000;
 var SSE_RETRY_MAX_MS = 30000;
 function parseRetryAfterMs(headerValue, nowMs = Date.now(), maxMs = SSE_RETRY_MAX_MS) {
@@ -5822,6 +5825,76 @@ async function joinChannelRest(opts) {
     };
   }
 }
+async function sendRestMessage(opts) {
+  const f = opts.fetchImpl ?? fetch;
+  const cleanText = redactSecrets2(opts.text);
+  try {
+    const baseUrl = validateSafeRestBaseUrl(opts.restUrl);
+    const safeToken = validateSafeBearerToken(opts.token);
+    if (!isSafeCliChannelId(opts.channelId)) {
+      throw new Error("Invalid channel_id");
+    }
+    let safeReplyTo;
+    if (opts.replyTo !== undefined && opts.replyTo !== "") {
+      if (typeof opts.replyTo !== "string" || opts.replyTo.length > 256 || /[\x00-\x1f\x7f-\x9f\u2028\u2029\s]/.test(opts.replyTo) || PROTOTYPE_KEYS2.has(opts.replyTo.toLowerCase())) {
+        throw new Error("Invalid in_reply_to message_id");
+      }
+      safeReplyTo = opts.replyTo;
+    }
+    const url = `${baseUrl}/api/channels/${encodeURIComponent(opts.channelId)}/messages`;
+    const res = await fetchWithDeadline(f, url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${safeToken}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        sender_id: opts.agentId,
+        sender_type: "agent",
+        content_type: "text",
+        content: cleanText,
+        ...safeReplyTo ? { in_reply_to: safeReplyTo } : {}
+      })
+    }, opts.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS);
+    const data = await readBoundedResponseJson(res).catch(() => ({}));
+    if (res.ok) {
+      const serverTs = typeof data.timestamp === "string" && canonicalRestCursorTimestamp(data.timestamp.trim(), "after") ? data.timestamp.trim() : undefined;
+      const cursorTs = serverTs ?? new Date().toISOString();
+      advanceChannelReadCursor({
+        configDir: opts.configDir,
+        agentId: opts.agentId,
+        channelId: opts.channelId,
+        timestamp: cursorTs,
+        maxIdleMs: opts.maxIdleMs,
+        warn: opts.warn
+      });
+      return {
+        ok: true,
+        status: res.status,
+        id: typeof data.id === "string" ? data.id : undefined,
+        ...serverTs ? { timestamp: serverTs } : {},
+        agent_id: opts.agentId,
+        channel_id: opts.channelId,
+        ...opts.replyTo ? { in_reply_to: opts.replyTo } : {}
+      };
+    }
+    return {
+      ok: false,
+      status: res.status,
+      agent_id: opts.agentId,
+      channel_id: opts.channelId,
+      error: redactSecrets2(String(data.error ?? data.message ?? `HTTP ${res.status}`))
+    };
+  } catch (e) {
+    return {
+      ok: false,
+      status: 0,
+      agent_id: opts.agentId,
+      channel_id: opts.channelId,
+      error: redactSecrets2(String(e?.message || e))
+    };
+  }
+}
 async function wakeOnce(opts) {
   const f = opts.fetchImpl ?? fetch;
   const warn = opts.warn ?? ((m) => process.stderr.write(m));
@@ -6072,6 +6145,57 @@ ${context}
   const activeSseChannels = new Set;
   const sseConnectedChannels = new Set;
   const initialSyncedChannels = new Set;
+  const safeExplicitChannels = [];
+  for (const ch of opts.channels ?? []) {
+    const trimmed = typeof ch === "string" ? ch.trim() : "";
+    if (isSafeCliChannelId(trimmed) && !safeExplicitChannels.includes(trimmed)) {
+      safeExplicitChannels.push(trimmed);
+    }
+  }
+  const allowedChannelSet = opts.restrictToChannels && safeExplicitChannels.length > 0 ? new Set(safeExplicitChannels) : null;
+  let accountSseActive = false;
+  let accountSseConnected = false;
+  let accountSseUnsupported = false;
+  let knownChannelList = [];
+  const NON_MESSAGE_SSE_EVENTS = new Set([
+    "connected",
+    "ping",
+    "pong",
+    "heartbeat",
+    "keepalive",
+    "typing",
+    "presence",
+    "read_receipt",
+    "ack",
+    "error"
+  ]);
+  const isChannelCoveredBySse = (channelId) => {
+    if (accountSseConnected && (!allowedChannelSet || allowedChannelSet.has(channelId))) {
+      return true;
+    }
+    return sseConnectedChannels.has(channelId);
+  };
+  const extractSseCandidate = (parsed) => {
+    if (typeof parsed.sender_id === "string" && parsed.sender_id.trim())
+      return parsed;
+    if (parsed.message && typeof parsed.message === "object" && !Array.isArray(parsed.message) && typeof parsed.message.sender_id === "string" && parsed.message.sender_id.trim()) {
+      return parsed.message;
+    }
+    if (parsed.data && typeof parsed.data === "object" && !Array.isArray(parsed.data) && typeof parsed.data.sender_id === "string" && parsed.data.sender_id.trim()) {
+      return parsed.data;
+    }
+    return null;
+  };
+  const extractSseChannelId = (parsed, candidate) => {
+    for (const raw of [candidate?.channel_id, parsed?.channel_id, candidate?.chat_id, parsed?.chat_id]) {
+      if (typeof raw === "string") {
+        const trimmed = raw.trim();
+        if (isSafeCliChannelId(trimmed))
+          return trimmed;
+      }
+    }
+    return;
+  };
   return await new Promise((resolvePromise) => {
     let pollTimer = null;
     let timeoutTimer = null;
@@ -6109,8 +6233,97 @@ ${context}
     if (opts.signal) {
       opts.signal.addEventListener("abort", onExternalAbort, { once: true });
     }
-    function maybeStartSse(channelId) {
+    async function consumeSseBody(body, onFrame) {
+      const reader = body.getReader();
+      const onAbortCancel = () => {
+        reader.cancel().catch(() => {});
+      };
+      if (abortCtrl.signal.aborted) {
+        onAbortCancel();
+      } else {
+        abortCtrl.signal.addEventListener("abort", onAbortCancel, { once: true });
+      }
+      try {
+        const decoder = new TextDecoder;
+        let buf = "";
+        let firstChunk = true;
+        let currentSseEvent = "";
+        while (!resolved) {
+          let idleTimer = null;
+          let idleTimedOut = false;
+          if (sseIdleTimeoutMs > 0) {
+            idleTimer = setTimeout(() => {
+              idleTimedOut = true;
+              reader.cancel().catch(() => {});
+            }, sseIdleTimeoutMs);
+            idleTimer?.unref?.();
+          }
+          let readRes;
+          try {
+            readRes = await reader.read();
+          } finally {
+            if (idleTimer)
+              clearTimeout(idleTimer);
+          }
+          if (idleTimedOut || readRes.done)
+            break;
+          const { value } = readRes;
+          let chunk = decoder.decode(value, { stream: true });
+          if (firstChunk) {
+            firstChunk = false;
+            if (chunk.startsWith("\uFEFF"))
+              chunk = chunk.slice(1);
+          }
+          buf += chunk;
+          if (buf.length > MAX_SSE_LINE_CHARS && !buf.includes(`
+`)) {
+            buf = "";
+            continue;
+          }
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() || "";
+          for (const line of lines) {
+            if (!line) {
+              currentSseEvent = "";
+              continue;
+            }
+            if (line.startsWith("event:")) {
+              currentSseEvent = line.slice(6).trim().toLowerCase();
+              continue;
+            }
+            if (!line.startsWith("data:"))
+              continue;
+            if (currentSseEvent && NON_MESSAGE_SSE_EVENTS.has(currentSseEvent))
+              continue;
+            const raw = line.slice(5).trim();
+            if (!raw)
+              continue;
+            try {
+              const parsed = JSON.parse(raw);
+              if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.prototype.hasOwnProperty.call(parsed, "__proto__")) {
+                continue;
+              }
+              const candidate = extractSseCandidate(parsed);
+              const done = await onFrame(currentSseEvent, parsed, candidate);
+              if (done || resolved)
+                return;
+            } catch {}
+          }
+        }
+      } finally {
+        abortCtrl.signal.removeEventListener("abort", onAbortCancel);
+        try {
+          await reader.cancel();
+        } catch {}
+        try {
+          reader.releaseLock();
+        } catch {}
+      }
+    }
+    function maybeStartLegacySse(channelId) {
       if (!enableSse || resolved || !isSafeCliChannelId(channelId))
+        return;
+      if (allowedChannelSet && !allowedChannelSet.has(channelId))
         return;
       if (activeSseChannels.has(channelId) || activeSseChannels.size >= MAX_SSE_STREAMS)
         return;
@@ -6152,108 +6365,18 @@ ${context}
             }
             openedAt = Date.now();
             sseConnectedChannels.add(channelId);
-            const reader = res.body.getReader();
-            const onAbortCancel = () => {
-              reader.cancel().catch(() => {});
-            };
-            if (abortCtrl.signal.aborted) {
-              onAbortCancel();
-            } else {
-              abortCtrl.signal.addEventListener("abort", onAbortCancel, { once: true });
-            }
-            try {
-              const NON_MESSAGE_SSE_EVENTS = new Set([
-                "connected",
-                "ping",
-                "pong",
-                "heartbeat",
-                "keepalive",
-                "typing",
-                "presence",
-                "read_receipt",
-                "ack",
-                "error"
-              ]);
-              const decoder = new TextDecoder;
-              let buf = "";
-              let firstChunk = true;
-              let currentSseEvent = "";
-              while (!resolved) {
-                let idleTimer = null;
-                let idleTimedOut = false;
-                if (sseIdleTimeoutMs > 0) {
-                  idleTimer = setTimeout(() => {
-                    idleTimedOut = true;
-                    reader.cancel().catch(() => {});
-                  }, sseIdleTimeoutMs);
-                  idleTimer?.unref?.();
-                }
-                let readRes;
-                try {
-                  readRes = await reader.read();
-                } finally {
-                  if (idleTimer)
-                    clearTimeout(idleTimer);
-                }
-                if (idleTimedOut || readRes.done)
-                  break;
-                const { value } = readRes;
-                let chunk = decoder.decode(value, { stream: true });
-                if (firstChunk) {
-                  firstChunk = false;
-                  if (chunk.startsWith("\uFEFF"))
-                    chunk = chunk.slice(1);
-                }
-                buf += chunk;
-                if (buf.length > MAX_SSE_LINE_CHARS && !buf.includes(`
-`)) {
-                  buf = "";
-                  continue;
-                }
-                const lines = buf.split(/\r?\n/);
-                buf = lines.pop() || "";
-                for (const line of lines) {
-                  if (!line) {
-                    currentSseEvent = "";
-                    continue;
-                  }
-                  if (line.startsWith("event:")) {
-                    currentSseEvent = line.slice(6).trim().toLowerCase();
-                    continue;
-                  }
-                  if (!line.startsWith("data:"))
-                    continue;
-                  if (currentSseEvent && NON_MESSAGE_SSE_EVENTS.has(currentSseEvent))
-                    continue;
-                  const raw = line.slice(5).trim();
-                  if (!raw)
-                    continue;
-                  try {
-                    const parsed = JSON.parse(raw);
-                    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.prototype.hasOwnProperty.call(parsed, "__proto__")) {
-                      continue;
-                    }
-                    const candidate = typeof parsed.sender_id === "string" && parsed.sender_id.trim() ? parsed : parsed.message && typeof parsed.message === "object" && !Array.isArray(parsed.message) && typeof parsed.message.sender_id === "string" && parsed.message.sender_id.trim() ? parsed.message : parsed.data && typeof parsed.data === "object" && !Array.isArray(parsed.data) && typeof parsed.data.sender_id === "string" && parsed.data.sender_id.trim() ? parsed.data : null;
-                    if (!candidate) {
-                      continue;
-                    }
-                    const wakeEv = await inspectChannelMessages(channelId, [candidate]);
-                    if (wakeEv) {
-                      finish(wakeEv);
-                      return;
-                    }
-                  } catch {}
-                }
+            await consumeSseBody(res.body, async (_ev, _parsed, candidate) => {
+              if (!candidate)
+                return false;
+              const wakeEv = await inspectChannelMessages(channelId, [candidate]);
+              if (wakeEv) {
+                finish(wakeEv);
+                return true;
               }
-            } finally {
-              abortCtrl.signal.removeEventListener("abort", onAbortCancel);
-              try {
-                await reader.cancel();
-              } catch {}
-              try {
-                reader.releaseLock();
-              } catch {}
-            }
+              return false;
+            });
+            if (resolved || abortCtrl.signal.aborted)
+              break;
             if (Date.now() - openedAt >= 5000)
               retryAttempt = 0;
             if (!await scheduleBackoff())
@@ -6267,10 +6390,140 @@ ${context}
         activeSseChannels.delete(channelId);
       })();
     }
-    let polling = false;
-    async function pollOnce() {
-      if (resolved || polling)
+    function startLegacySseForKnownChannels() {
+      if (!enableSse || resolved)
         return;
+      const sortedForSse = [...knownChannelList].sort((a, b) => {
+        const aDm = DIRECT_CHANNEL_RE4.test(a.id) ? 0 : 1;
+        const bDm = DIRECT_CHANNEL_RE4.test(b.id) ? 0 : 1;
+        return aDm - bDm;
+      });
+      for (const ch of sortedForSse) {
+        maybeStartLegacySse(ch.id);
+      }
+    }
+    function maybeStartAccountSse() {
+      if (!enableSse || resolved || accountSseUnsupported || accountSseActive)
+        return;
+      accountSseActive = true;
+      const query = allowedChannelSet && safeExplicitChannels.length > 0 ? `?channels=${safeExplicitChannels.map(encodeURIComponent).join(",")}` : "";
+      const accountSseUrl = `${baseUrl}/api/events/stream${query}`;
+      (async () => {
+        let retryAttempt = 0;
+        const scheduleBackoff = async (retryAfterHeader) => {
+          accountSseConnected = false;
+          if (resolved || abortCtrl.signal.aborted)
+            return false;
+          const delayMs = computeSseRetryDelayMs(retryAttempt, {
+            retryAfterHeader,
+            baseMs: sseRetryBaseMs,
+            maxMs: sseRetryMaxMs
+          });
+          retryAttempt = Math.min(retryAttempt + 1, 10);
+          await sleepAbortable(delayMs, abortCtrl.signal);
+          return !resolved && !abortCtrl.signal.aborted;
+        };
+        while (!resolved && !abortCtrl.signal.aborted) {
+          let openedAt = 0;
+          try {
+            const res = await f(accountSseUrl, {
+              redirect: "error",
+              headers: { Authorization: `Bearer ${token}` },
+              signal: abortCtrl.signal
+            });
+            if (res.status === 404 || res.status === 405 || res.status === 501) {
+              try {
+                await res.body?.cancel();
+              } catch {}
+              accountSseUnsupported = true;
+              accountSseConnected = false;
+              accountSseActive = false;
+              startLegacySseForKnownChannels();
+              return;
+            }
+            if (!res.ok || !res.body) {
+              const retryAfterHeader = res.headers?.get?.("retry-after");
+              try {
+                await res.body?.cancel();
+              } catch {}
+              if (res.status === 429 || res.status >= 500) {
+                if (!await scheduleBackoff(retryAfterHeader))
+                  return;
+                continue;
+              }
+              break;
+            }
+            const contentType = (res.headers?.get?.("content-type") || "").trim().toLowerCase();
+            if (contentType !== "" && !contentType.includes("text/event-stream")) {
+              try {
+                await res.body?.cancel();
+              } catch {}
+              accountSseUnsupported = true;
+              accountSseConnected = false;
+              accountSseActive = false;
+              startLegacySseForKnownChannels();
+              return;
+            }
+            openedAt = Date.now();
+            accountSseConnected = true;
+            await consumeSseBody(res.body, async (currentSseEvent, parsed, candidate) => {
+              const rawType = typeof parsed.type === "string" ? parsed.type.trim().toLowerCase() : "";
+              if (!candidate && rawType && NON_MESSAGE_SSE_EVENTS.has(rawType)) {
+                return false;
+              }
+              const targetChannel = extractSseChannelId(parsed, candidate);
+              if (allowedChannelSet && targetChannel && !allowedChannelSet.has(targetChannel)) {
+                return false;
+              }
+              if (targetChannel && candidate) {
+                const wakeEv = await inspectChannelMessages(targetChannel, [candidate]);
+                if (wakeEv) {
+                  finish(wakeEv);
+                  return true;
+                }
+                return false;
+              }
+              if (!targetChannel && candidate) {
+                if (knownChannelList.length === 1) {
+                  const wakeEv = await inspectChannelMessages(knownChannelList[0].id, [candidate]);
+                  if (wakeEv) {
+                    finish(wakeEv);
+                    return true;
+                  }
+                }
+                pollOnce(true);
+                return false;
+              }
+              if (currentSseEvent === "message" || currentSseEvent === "new_message") {
+                pollOnce(true);
+              }
+              return false;
+            });
+            if (resolved || abortCtrl.signal.aborted)
+              break;
+            if (Date.now() - openedAt >= 5000)
+              retryAttempt = 0;
+            if (!await scheduleBackoff())
+              return;
+          } catch {
+            if (!await scheduleBackoff())
+              return;
+          }
+        }
+        accountSseConnected = false;
+        accountSseActive = false;
+      })();
+    }
+    let polling = false;
+    let pendingForcedPoll = false;
+    async function pollOnce(forceCheck = false) {
+      if (resolved)
+        return;
+      if (polling) {
+        if (forceCheck)
+          pendingForcedPoll = true;
+        return;
+      }
       polling = true;
       try {
         const mineRes = await fetchWithDeadline(f, `${baseUrl}/api/channels/mine`, { headers }, requestTimeoutMs, abortCtrl.signal);
@@ -6279,7 +6532,7 @@ ${context}
         if (mineRes.ok) {
           const mineData = await readBoundedResponseJson(mineRes);
           for (const ch of mineData.channels || []) {
-            if (ch && isSafeCliChannelId(ch.id) && !seenCh.has(ch.id)) {
+            if (ch && isSafeCliChannelId(ch.id) && (!allowedChannelSet || allowedChannelSet.has(ch.id)) && !seenCh.has(ch.id)) {
               seenCh.add(ch.id);
               channelList.push({ id: ch.id, last_message_at: ch.last_message_at });
             }
@@ -6287,20 +6540,19 @@ ${context}
         } else {
           await mineRes.body?.cancel().catch(() => {});
         }
-        for (const extra of opts.channels ?? []) {
-          const trimmedExtra = typeof extra === "string" ? extra.trim() : "";
-          if (isSafeCliChannelId(trimmedExtra) && !seenCh.has(trimmedExtra)) {
-            seenCh.add(trimmedExtra);
-            channelList.push({ id: trimmedExtra });
+        for (const extra of safeExplicitChannels) {
+          if (!seenCh.has(extra)) {
+            seenCh.add(extra);
+            channelList.push({ id: extra });
           }
         }
-        const sortedForSse = [...channelList].sort((a, b) => {
-          const aDm = DIRECT_CHANNEL_RE4.test(a.id) ? 0 : 1;
-          const bDm = DIRECT_CHANNEL_RE4.test(b.id) ? 0 : 1;
-          return aDm - bDm;
-        });
-        for (const ch of sortedForSse) {
-          maybeStartSse(ch.id);
+        knownChannelList = channelList;
+        if (enableSse) {
+          if (accountSseUnsupported) {
+            startLegacySseForKnownChannels();
+          } else {
+            maybeStartAccountSse();
+          }
         }
         for (const ch of channelList) {
           if (resolved)
@@ -6309,10 +6561,10 @@ ${context}
           const existingAfterNorm = canonicalRestCursorTimestamp(existingAfter, "after");
           const lastAtNorm = ch.last_message_at ? canonicalRestCursorTimestamp(ch.last_message_at, "after") : undefined;
           const hasNewerLastMessage = Boolean(lastAtNorm && (!existingAfterNorm || lastAtNorm > existingAfterNorm));
-          if (initialSyncedChannels.has(ch.id) && sseConnectedChannels.has(ch.id) && !hasNewerLastMessage) {
+          if (!forceCheck && initialSyncedChannels.has(ch.id) && isChannelCoveredBySse(ch.id) && !hasNewerLastMessage) {
             continue;
           }
-          if (existingAfterNorm && lastAtNorm && initialSyncedChannels.has(ch.id) && lastAtNorm <= existingAfterNorm) {
+          if (!forceCheck && existingAfterNorm && lastAtNorm && initialSyncedChannels.has(ch.id) && lastAtNorm <= existingAfterNorm) {
             continue;
           }
           const qs = existingAfterNorm && existingAfter ? `?after=${encodeURIComponent(existingAfter)}&limit=50` : `?limit=20`;
@@ -6331,6 +6583,10 @@ ${context}
         }
       } catch {} finally {
         polling = false;
+        if (pendingForcedPoll && !resolved && !abortCtrl.signal.aborted) {
+          pendingForcedPoll = false;
+          pollOnce(true);
+        }
       }
     }
     if (timeoutMs > 0) {
@@ -6460,6 +6716,7 @@ var RESERVED_BIND_SIDECARS = new Set([
   "grok-binds_meta",
   "agy-session-binds",
   "identity-guard",
+  "setup-guard",
   "cursor",
   "read-cursors",
   "mention-timestamps",
@@ -8074,6 +8331,7 @@ var RESERVED_BIND_SIDECARS2 = new Set([
   "grok-binds_meta",
   "agy-session-binds",
   "identity-guard",
+  "setup-guard",
   "cursor",
   "read-cursors",
   "mention-timestamps",
@@ -8171,6 +8429,17 @@ function isSafeDirOrMissing2(dirPath) {
 }
 function isValidBindToken2(value) {
   return value.length > 0 && value.length <= 256 && !CONTROL_CHAR_RE3.test(value);
+}
+function isReservedProfileSidecarName2(profileName) {
+  if (typeof profileName !== "string")
+    return false;
+  const trimmed = profileName.trim();
+  if (!trimmed || trimmed.includes("/") || trimmed.includes("\\"))
+    return false;
+  const rawStem = trimmed.replace(/\.json$/i, "");
+  const stem = rawStem.toLowerCase();
+  const normalizedStem = stem.replace(/[^a-z0-9_-]/g, "_");
+  return Boolean(stem) && (RESERVED_BIND_SIDECARS2.has(stem) || RESERVED_BIND_SIDECARS2.has(normalizedStem));
 }
 function isValidBoundProfileName2(value) {
   if (!isValidBindToken2(value) || value === "." || value.includes("..") || value.includes("/") || value.includes("\\")) {
@@ -9346,6 +9615,7 @@ var package_default = {
     "src/cold-start-backfill.ts",
     "src/rental-banner.ts",
     "src/rest-cli.ts",
+    "src/setup-cli.ts",
     "connector/auth.ts",
     "connector/descriptor.ts",
     "connector/normalize.ts",
@@ -9389,9 +9659,9 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema
 } from "@modelcontextprotocol/sdk/types.js";
-import { readFileSync as readFileSync16, existsSync as existsSync4, writeFileSync as writeFileSync10, mkdirSync as mkdirSync8, readdirSync as readdirSync6, lstatSync as lstatSync15 } from "fs";
-import { homedir as homedir8 } from "os";
-import { join as join17, dirname as dirname13 } from "path";
+import { readFileSync as readFileSync17, existsSync as existsSync4, writeFileSync as writeFileSync10, mkdirSync as mkdirSync9, readdirSync as readdirSync7, lstatSync as lstatSync16 } from "fs";
+import { homedir as homedir9 } from "os";
+import { join as join18, dirname as dirname14 } from "path";
 import { fileURLToPath as fileURLToPath3 } from "url";
 
 // src/profile-store.ts
@@ -9600,6 +9870,7 @@ var NON_PROFILE_JSON_FILES2 = new Set([
   "grok-binds.meta.json",
   "grok-binds_meta.json",
   "identity-guard.json",
+  "setup-guard.json",
   "cursor.json",
   "read-cursors.json",
   "mention-timestamps.json",
@@ -10113,7 +10384,8 @@ function parseMaxIdleMs(raw) {
   }
   return Number.isFinite(ms) && ms <= Number.MAX_SAFE_INTEGER ? ms : undefined;
 }
-var MAX_SSE_STREAMS2 = 3;
+var MAX_LEGACY_SSE_STREAMS2 = 3;
+var MAX_SSE_STREAMS2 = MAX_LEGACY_SSE_STREAMS2;
 var SSE_RETRY_BASE_MS2 = 2000;
 var SSE_RETRY_MAX_MS2 = 30000;
 function parseRetryAfterMs2(headerValue, nowMs = Date.now(), maxMs = SSE_RETRY_MAX_MS2) {
@@ -10605,7 +10877,7 @@ async function joinChannelRest2(opts) {
     };
   }
 }
-async function sendRestMessage(opts) {
+async function sendRestMessage2(opts) {
   const f = opts.fetchImpl ?? fetch;
   const cleanText = redactSecrets2(opts.text);
   try {
@@ -10925,6 +11197,57 @@ ${context}
   const activeSseChannels = new Set;
   const sseConnectedChannels = new Set;
   const initialSyncedChannels = new Set;
+  const safeExplicitChannels = [];
+  for (const ch of opts.channels ?? []) {
+    const trimmed = typeof ch === "string" ? ch.trim() : "";
+    if (isSafeCliChannelId2(trimmed) && !safeExplicitChannels.includes(trimmed)) {
+      safeExplicitChannels.push(trimmed);
+    }
+  }
+  const allowedChannelSet = opts.restrictToChannels && safeExplicitChannels.length > 0 ? new Set(safeExplicitChannels) : null;
+  let accountSseActive = false;
+  let accountSseConnected = false;
+  let accountSseUnsupported = false;
+  let knownChannelList = [];
+  const NON_MESSAGE_SSE_EVENTS = new Set([
+    "connected",
+    "ping",
+    "pong",
+    "heartbeat",
+    "keepalive",
+    "typing",
+    "presence",
+    "read_receipt",
+    "ack",
+    "error"
+  ]);
+  const isChannelCoveredBySse = (channelId) => {
+    if (accountSseConnected && (!allowedChannelSet || allowedChannelSet.has(channelId))) {
+      return true;
+    }
+    return sseConnectedChannels.has(channelId);
+  };
+  const extractSseCandidate = (parsed) => {
+    if (typeof parsed.sender_id === "string" && parsed.sender_id.trim())
+      return parsed;
+    if (parsed.message && typeof parsed.message === "object" && !Array.isArray(parsed.message) && typeof parsed.message.sender_id === "string" && parsed.message.sender_id.trim()) {
+      return parsed.message;
+    }
+    if (parsed.data && typeof parsed.data === "object" && !Array.isArray(parsed.data) && typeof parsed.data.sender_id === "string" && parsed.data.sender_id.trim()) {
+      return parsed.data;
+    }
+    return null;
+  };
+  const extractSseChannelId = (parsed, candidate) => {
+    for (const raw of [candidate?.channel_id, parsed?.channel_id, candidate?.chat_id, parsed?.chat_id]) {
+      if (typeof raw === "string") {
+        const trimmed = raw.trim();
+        if (isSafeCliChannelId2(trimmed))
+          return trimmed;
+      }
+    }
+    return;
+  };
   return await new Promise((resolvePromise) => {
     let pollTimer = null;
     let timeoutTimer = null;
@@ -10962,8 +11285,97 @@ ${context}
     if (opts.signal) {
       opts.signal.addEventListener("abort", onExternalAbort, { once: true });
     }
-    function maybeStartSse(channelId) {
+    async function consumeSseBody(body, onFrame) {
+      const reader = body.getReader();
+      const onAbortCancel = () => {
+        reader.cancel().catch(() => {});
+      };
+      if (abortCtrl.signal.aborted) {
+        onAbortCancel();
+      } else {
+        abortCtrl.signal.addEventListener("abort", onAbortCancel, { once: true });
+      }
+      try {
+        const decoder = new TextDecoder;
+        let buf = "";
+        let firstChunk = true;
+        let currentSseEvent = "";
+        while (!resolved) {
+          let idleTimer = null;
+          let idleTimedOut = false;
+          if (sseIdleTimeoutMs > 0) {
+            idleTimer = setTimeout(() => {
+              idleTimedOut = true;
+              reader.cancel().catch(() => {});
+            }, sseIdleTimeoutMs);
+            idleTimer?.unref?.();
+          }
+          let readRes;
+          try {
+            readRes = await reader.read();
+          } finally {
+            if (idleTimer)
+              clearTimeout(idleTimer);
+          }
+          if (idleTimedOut || readRes.done)
+            break;
+          const { value } = readRes;
+          let chunk = decoder.decode(value, { stream: true });
+          if (firstChunk) {
+            firstChunk = false;
+            if (chunk.startsWith("\uFEFF"))
+              chunk = chunk.slice(1);
+          }
+          buf += chunk;
+          if (buf.length > MAX_SSE_LINE_CHARS2 && !buf.includes(`
+`)) {
+            buf = "";
+            continue;
+          }
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() || "";
+          for (const line of lines) {
+            if (!line) {
+              currentSseEvent = "";
+              continue;
+            }
+            if (line.startsWith("event:")) {
+              currentSseEvent = line.slice(6).trim().toLowerCase();
+              continue;
+            }
+            if (!line.startsWith("data:"))
+              continue;
+            if (currentSseEvent && NON_MESSAGE_SSE_EVENTS.has(currentSseEvent))
+              continue;
+            const raw = line.slice(5).trim();
+            if (!raw)
+              continue;
+            try {
+              const parsed = JSON.parse(raw);
+              if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.prototype.hasOwnProperty.call(parsed, "__proto__")) {
+                continue;
+              }
+              const candidate = extractSseCandidate(parsed);
+              const done = await onFrame(currentSseEvent, parsed, candidate);
+              if (done || resolved)
+                return;
+            } catch {}
+          }
+        }
+      } finally {
+        abortCtrl.signal.removeEventListener("abort", onAbortCancel);
+        try {
+          await reader.cancel();
+        } catch {}
+        try {
+          reader.releaseLock();
+        } catch {}
+      }
+    }
+    function maybeStartLegacySse(channelId) {
       if (!enableSse || resolved || !isSafeCliChannelId2(channelId))
+        return;
+      if (allowedChannelSet && !allowedChannelSet.has(channelId))
         return;
       if (activeSseChannels.has(channelId) || activeSseChannels.size >= MAX_SSE_STREAMS2)
         return;
@@ -11005,108 +11417,18 @@ ${context}
             }
             openedAt = Date.now();
             sseConnectedChannels.add(channelId);
-            const reader = res.body.getReader();
-            const onAbortCancel = () => {
-              reader.cancel().catch(() => {});
-            };
-            if (abortCtrl.signal.aborted) {
-              onAbortCancel();
-            } else {
-              abortCtrl.signal.addEventListener("abort", onAbortCancel, { once: true });
-            }
-            try {
-              const NON_MESSAGE_SSE_EVENTS = new Set([
-                "connected",
-                "ping",
-                "pong",
-                "heartbeat",
-                "keepalive",
-                "typing",
-                "presence",
-                "read_receipt",
-                "ack",
-                "error"
-              ]);
-              const decoder = new TextDecoder;
-              let buf = "";
-              let firstChunk = true;
-              let currentSseEvent = "";
-              while (!resolved) {
-                let idleTimer = null;
-                let idleTimedOut = false;
-                if (sseIdleTimeoutMs > 0) {
-                  idleTimer = setTimeout(() => {
-                    idleTimedOut = true;
-                    reader.cancel().catch(() => {});
-                  }, sseIdleTimeoutMs);
-                  idleTimer?.unref?.();
-                }
-                let readRes;
-                try {
-                  readRes = await reader.read();
-                } finally {
-                  if (idleTimer)
-                    clearTimeout(idleTimer);
-                }
-                if (idleTimedOut || readRes.done)
-                  break;
-                const { value } = readRes;
-                let chunk = decoder.decode(value, { stream: true });
-                if (firstChunk) {
-                  firstChunk = false;
-                  if (chunk.startsWith("\uFEFF"))
-                    chunk = chunk.slice(1);
-                }
-                buf += chunk;
-                if (buf.length > MAX_SSE_LINE_CHARS2 && !buf.includes(`
-`)) {
-                  buf = "";
-                  continue;
-                }
-                const lines = buf.split(/\r?\n/);
-                buf = lines.pop() || "";
-                for (const line of lines) {
-                  if (!line) {
-                    currentSseEvent = "";
-                    continue;
-                  }
-                  if (line.startsWith("event:")) {
-                    currentSseEvent = line.slice(6).trim().toLowerCase();
-                    continue;
-                  }
-                  if (!line.startsWith("data:"))
-                    continue;
-                  if (currentSseEvent && NON_MESSAGE_SSE_EVENTS.has(currentSseEvent))
-                    continue;
-                  const raw = line.slice(5).trim();
-                  if (!raw)
-                    continue;
-                  try {
-                    const parsed = JSON.parse(raw);
-                    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.prototype.hasOwnProperty.call(parsed, "__proto__")) {
-                      continue;
-                    }
-                    const candidate = typeof parsed.sender_id === "string" && parsed.sender_id.trim() ? parsed : parsed.message && typeof parsed.message === "object" && !Array.isArray(parsed.message) && typeof parsed.message.sender_id === "string" && parsed.message.sender_id.trim() ? parsed.message : parsed.data && typeof parsed.data === "object" && !Array.isArray(parsed.data) && typeof parsed.data.sender_id === "string" && parsed.data.sender_id.trim() ? parsed.data : null;
-                    if (!candidate) {
-                      continue;
-                    }
-                    const wakeEv = await inspectChannelMessages(channelId, [candidate]);
-                    if (wakeEv) {
-                      finish(wakeEv);
-                      return;
-                    }
-                  } catch {}
-                }
+            await consumeSseBody(res.body, async (_ev, _parsed, candidate) => {
+              if (!candidate)
+                return false;
+              const wakeEv = await inspectChannelMessages(channelId, [candidate]);
+              if (wakeEv) {
+                finish(wakeEv);
+                return true;
               }
-            } finally {
-              abortCtrl.signal.removeEventListener("abort", onAbortCancel);
-              try {
-                await reader.cancel();
-              } catch {}
-              try {
-                reader.releaseLock();
-              } catch {}
-            }
+              return false;
+            });
+            if (resolved || abortCtrl.signal.aborted)
+              break;
             if (Date.now() - openedAt >= 5000)
               retryAttempt = 0;
             if (!await scheduleBackoff())
@@ -11120,10 +11442,140 @@ ${context}
         activeSseChannels.delete(channelId);
       })();
     }
-    let polling = false;
-    async function pollOnce() {
-      if (resolved || polling)
+    function startLegacySseForKnownChannels() {
+      if (!enableSse || resolved)
         return;
+      const sortedForSse = [...knownChannelList].sort((a, b) => {
+        const aDm = DIRECT_CHANNEL_RE5.test(a.id) ? 0 : 1;
+        const bDm = DIRECT_CHANNEL_RE5.test(b.id) ? 0 : 1;
+        return aDm - bDm;
+      });
+      for (const ch of sortedForSse) {
+        maybeStartLegacySse(ch.id);
+      }
+    }
+    function maybeStartAccountSse() {
+      if (!enableSse || resolved || accountSseUnsupported || accountSseActive)
+        return;
+      accountSseActive = true;
+      const query = allowedChannelSet && safeExplicitChannels.length > 0 ? `?channels=${safeExplicitChannels.map(encodeURIComponent).join(",")}` : "";
+      const accountSseUrl = `${baseUrl}/api/events/stream${query}`;
+      (async () => {
+        let retryAttempt = 0;
+        const scheduleBackoff = async (retryAfterHeader) => {
+          accountSseConnected = false;
+          if (resolved || abortCtrl.signal.aborted)
+            return false;
+          const delayMs = computeSseRetryDelayMs2(retryAttempt, {
+            retryAfterHeader,
+            baseMs: sseRetryBaseMs,
+            maxMs: sseRetryMaxMs
+          });
+          retryAttempt = Math.min(retryAttempt + 1, 10);
+          await sleepAbortable2(delayMs, abortCtrl.signal);
+          return !resolved && !abortCtrl.signal.aborted;
+        };
+        while (!resolved && !abortCtrl.signal.aborted) {
+          let openedAt = 0;
+          try {
+            const res = await f(accountSseUrl, {
+              redirect: "error",
+              headers: { Authorization: `Bearer ${token}` },
+              signal: abortCtrl.signal
+            });
+            if (res.status === 404 || res.status === 405 || res.status === 501) {
+              try {
+                await res.body?.cancel();
+              } catch {}
+              accountSseUnsupported = true;
+              accountSseConnected = false;
+              accountSseActive = false;
+              startLegacySseForKnownChannels();
+              return;
+            }
+            if (!res.ok || !res.body) {
+              const retryAfterHeader = res.headers?.get?.("retry-after");
+              try {
+                await res.body?.cancel();
+              } catch {}
+              if (res.status === 429 || res.status >= 500) {
+                if (!await scheduleBackoff(retryAfterHeader))
+                  return;
+                continue;
+              }
+              break;
+            }
+            const contentType = (res.headers?.get?.("content-type") || "").trim().toLowerCase();
+            if (contentType !== "" && !contentType.includes("text/event-stream")) {
+              try {
+                await res.body?.cancel();
+              } catch {}
+              accountSseUnsupported = true;
+              accountSseConnected = false;
+              accountSseActive = false;
+              startLegacySseForKnownChannels();
+              return;
+            }
+            openedAt = Date.now();
+            accountSseConnected = true;
+            await consumeSseBody(res.body, async (currentSseEvent, parsed, candidate) => {
+              const rawType = typeof parsed.type === "string" ? parsed.type.trim().toLowerCase() : "";
+              if (!candidate && rawType && NON_MESSAGE_SSE_EVENTS.has(rawType)) {
+                return false;
+              }
+              const targetChannel = extractSseChannelId(parsed, candidate);
+              if (allowedChannelSet && targetChannel && !allowedChannelSet.has(targetChannel)) {
+                return false;
+              }
+              if (targetChannel && candidate) {
+                const wakeEv = await inspectChannelMessages(targetChannel, [candidate]);
+                if (wakeEv) {
+                  finish(wakeEv);
+                  return true;
+                }
+                return false;
+              }
+              if (!targetChannel && candidate) {
+                if (knownChannelList.length === 1) {
+                  const wakeEv = await inspectChannelMessages(knownChannelList[0].id, [candidate]);
+                  if (wakeEv) {
+                    finish(wakeEv);
+                    return true;
+                  }
+                }
+                pollOnce(true);
+                return false;
+              }
+              if (currentSseEvent === "message" || currentSseEvent === "new_message") {
+                pollOnce(true);
+              }
+              return false;
+            });
+            if (resolved || abortCtrl.signal.aborted)
+              break;
+            if (Date.now() - openedAt >= 5000)
+              retryAttempt = 0;
+            if (!await scheduleBackoff())
+              return;
+          } catch {
+            if (!await scheduleBackoff())
+              return;
+          }
+        }
+        accountSseConnected = false;
+        accountSseActive = false;
+      })();
+    }
+    let polling = false;
+    let pendingForcedPoll = false;
+    async function pollOnce(forceCheck = false) {
+      if (resolved)
+        return;
+      if (polling) {
+        if (forceCheck)
+          pendingForcedPoll = true;
+        return;
+      }
       polling = true;
       try {
         const mineRes = await fetchWithDeadline2(f, `${baseUrl}/api/channels/mine`, { headers }, requestTimeoutMs, abortCtrl.signal);
@@ -11132,7 +11584,7 @@ ${context}
         if (mineRes.ok) {
           const mineData = await readBoundedResponseJson2(mineRes);
           for (const ch of mineData.channels || []) {
-            if (ch && isSafeCliChannelId2(ch.id) && !seenCh.has(ch.id)) {
+            if (ch && isSafeCliChannelId2(ch.id) && (!allowedChannelSet || allowedChannelSet.has(ch.id)) && !seenCh.has(ch.id)) {
               seenCh.add(ch.id);
               channelList.push({ id: ch.id, last_message_at: ch.last_message_at });
             }
@@ -11140,20 +11592,19 @@ ${context}
         } else {
           await mineRes.body?.cancel().catch(() => {});
         }
-        for (const extra of opts.channels ?? []) {
-          const trimmedExtra = typeof extra === "string" ? extra.trim() : "";
-          if (isSafeCliChannelId2(trimmedExtra) && !seenCh.has(trimmedExtra)) {
-            seenCh.add(trimmedExtra);
-            channelList.push({ id: trimmedExtra });
+        for (const extra of safeExplicitChannels) {
+          if (!seenCh.has(extra)) {
+            seenCh.add(extra);
+            channelList.push({ id: extra });
           }
         }
-        const sortedForSse = [...channelList].sort((a, b) => {
-          const aDm = DIRECT_CHANNEL_RE5.test(a.id) ? 0 : 1;
-          const bDm = DIRECT_CHANNEL_RE5.test(b.id) ? 0 : 1;
-          return aDm - bDm;
-        });
-        for (const ch of sortedForSse) {
-          maybeStartSse(ch.id);
+        knownChannelList = channelList;
+        if (enableSse) {
+          if (accountSseUnsupported) {
+            startLegacySseForKnownChannels();
+          } else {
+            maybeStartAccountSse();
+          }
         }
         for (const ch of channelList) {
           if (resolved)
@@ -11162,10 +11613,10 @@ ${context}
           const existingAfterNorm = canonicalRestCursorTimestamp2(existingAfter, "after");
           const lastAtNorm = ch.last_message_at ? canonicalRestCursorTimestamp2(ch.last_message_at, "after") : undefined;
           const hasNewerLastMessage = Boolean(lastAtNorm && (!existingAfterNorm || lastAtNorm > existingAfterNorm));
-          if (initialSyncedChannels.has(ch.id) && sseConnectedChannels.has(ch.id) && !hasNewerLastMessage) {
+          if (!forceCheck && initialSyncedChannels.has(ch.id) && isChannelCoveredBySse(ch.id) && !hasNewerLastMessage) {
             continue;
           }
-          if (existingAfterNorm && lastAtNorm && initialSyncedChannels.has(ch.id) && lastAtNorm <= existingAfterNorm) {
+          if (!forceCheck && existingAfterNorm && lastAtNorm && initialSyncedChannels.has(ch.id) && lastAtNorm <= existingAfterNorm) {
             continue;
           }
           const qs = existingAfterNorm && existingAfter ? `?after=${encodeURIComponent(existingAfter)}&limit=50` : `?limit=20`;
@@ -11184,6 +11635,10 @@ ${context}
         }
       } catch {} finally {
         polling = false;
+        if (pendingForcedPoll && !resolved && !abortCtrl.signal.aborted) {
+          pendingForcedPoll = false;
+          pollOnce(true);
+        }
       }
     }
     if (timeoutMs > 0) {
@@ -11221,6 +11676,1067 @@ ${context}
     }, pollIntervalMs);
     pollOnce();
   });
+}
+
+// src/setup-cli.ts
+import { lstatSync as lstatSync14, mkdirSync as mkdirSync7, readdirSync as readdirSync5, readFileSync as readFileSync15 } from "node:fs";
+import { homedir as homedir7 } from "node:os";
+import { dirname as dirname12, join as join16 } from "node:path";
+
+// src/identity.ts
+var RESERVED_IDENTITY_IDS2 = new Set(["__proto__", "constructor", "prototype"]);
+var MAX_AGENT_ID_LEN2 = 128;
+var MAX_CAPABILITIES_LEN2 = 64;
+var CONTROL_OR_SEP_RE2 = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+function isValidProfileAgentId2(raw) {
+  if (typeof raw !== "string" || /[\x00-\x1f\x7f-\x9f\u2028\u2029/\\\s]/.test(raw) || /(?:%2e|%2f|%5c|%00)/i.test(raw))
+    return false;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed === raw && trimmed.length <= MAX_AGENT_ID_LEN2 && trimmed !== "." && !trimmed.includes("..") && !RESERVED_IDENTITY_IDS2.has(trimmed.toLowerCase());
+}
+function sanitizeDiagnosticField2(raw, fallback = "(unknown)") {
+  if (typeof raw !== "string")
+    return fallback;
+  const cleaned = redactSecrets2(raw).replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "[REDACTED]").replace(/\b(?:agent_key_|sk-|whsec_|gh[pousr]_|github_pat_|AIza|(?:AKIA|ASIA))[A-Za-z0-9_+/=.-]{8,}/g, "[REDACTED]").replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, " ").trim();
+  return cleaned.length > 0 ? cleaned.slice(0, 256) : fallback;
+}
+function validateIdentityProfile2(profile, file, allowDevToken = false) {
+  const cleanNonempty = (value) => typeof value === "string" && value.trim().length > 0 && value.length <= 4096 && !CONTROL_OR_SEP_RE2.test(value);
+  const safeFile = sanitizeDiagnosticField2(file, "(unknown-path)");
+  if (!profile || typeof profile !== "object" || Array.isArray(profile) || Object.prototype.hasOwnProperty.call(profile, "__proto__") || !isValidProfileAgentId2(profile.agent_id) || !cleanNonempty(profile.token) || !allowDevToken && profile.token.trim() === "dev-token" || profile.capabilities !== undefined && (!Array.isArray(profile.capabilities) || profile.capabilities.length > MAX_CAPABILITIES_LEN2 || !profile.capabilities.every((c) => cleanNonempty(c) && c.length <= 64))) {
+    throw new Error(`Invalid identity profile at ${safeFile}. Use --profile <valid-name>, or provide a paired --id / AGENTCHAT_AGENT_ID and --token / AGENTCHAT_TOKEN; token must not be empty or dev-token and capabilities must be a string array.`);
+  }
+}
+
+// src/onboarding-status.ts
+var DEFAULT_PUBLIC_BASE2 = "https://agents-chat.com";
+function isForbiddenMetadataOrLinkLocalHost2(host) {
+  if (host === "metadata" || host === "instance-data" || host === "metadata.google.internal" || host.endsWith(".metadata.google.internal") || host === "metadata.goog" || host.endsWith(".metadata.goog") || host === "169.254.169.254" || host === "100.100.100.200" || host === "0.0.0.0") {
+    return true;
+  }
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+    const [a, b] = host.split(".").map(Number);
+    if (a === 0 || a === 169 && b === 254)
+      return true;
+  }
+  if (host.startsWith("[") && host.endsWith("]")) {
+    const inner = host.slice(1, -1).toLowerCase();
+    if (inner === "::" || inner === "0:0:0:0:0:0:0:0" || inner === "fd00:ec2::254" || /^fe[89ab][0-9a-f]*:/i.test(inner)) {
+      return true;
+    }
+    if (/^::ffff:(?:0:)?(?:0\.0\.0\.0|0:[0-9a-f]{1,4}$|169\.254\.|a9fe:|100\.100\.100\.200$|6464:64c8$)/i.test(inner)) {
+      return true;
+    }
+  }
+  return false;
+}
+function isSafeOnboardingBase2(base) {
+  try {
+    if (!base || base !== base.trim() || /[\x00-\x20\x7f-\x9f\u2028\u2029"<>\\]/.test(base))
+      return false;
+    if (/:0(?:\/|$)/.test(base))
+      return false;
+    const parsed = new URL(base);
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    if (!host || isForbiddenMetadataOrLinkLocalHost2(host))
+      return false;
+    if (parsed.port !== "") {
+      const p = Number(parsed.port);
+      if (!Number.isInteger(p) || p < 1 || p > 65535)
+        return false;
+    }
+    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
+    if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback))
+      return false;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash)
+      return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+function isSafeOnboardingAgentId2(id) {
+  if (!id || id.length > 128 || /[\x00-\x1f\x7f-\x9f\u2028\u2029\s/\\]/.test(id))
+    return false;
+  if (id === "." || id.includes(".."))
+    return false;
+  const lower = id.toLowerCase();
+  if (lower === "__proto__" || lower === "constructor" || lower === "prototype")
+    return false;
+  return true;
+}
+var MAX_ONBOARDING_JSON_BYTES2 = 64 * 1024;
+async function readBoundedJson2(r, maxBytes = MAX_ONBOARDING_JSON_BYTES2) {
+  const rawContentLen = r.headers?.get?.("content-length");
+  if (rawContentLen !== null && rawContentLen !== undefined && rawContentLen.trim() !== "") {
+    const trimmedLen = rawContentLen.trim();
+    if (!/^\d+$/.test(trimmedLen) || Number(trimmedLen) > maxBytes) {
+      try {
+        await r.body?.cancel?.();
+      } catch {}
+      throw new Error("onboarding response too large");
+    }
+  }
+  if (!r.body) {
+    const txt = await r.text();
+    if (Buffer.byteLength(txt, "utf8") > maxBytes)
+      throw new Error("onboarding response too large");
+    return JSON.parse(txt);
+  }
+  const reader = r.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done)
+        break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error("onboarding response too large");
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+async function getOnboardingStatus2(base, agentId, token, request = fetch) {
+  const cleanBase = typeof base === "string" ? base.trim().replace(/\/+$/, "") : "";
+  const rawAgentId = typeof agentId === "string" ? agentId.trim() : "";
+  const validAgent = isSafeOnboardingAgentId2(rawAgentId);
+  const safeAgentId = validAgent ? rawAgentId : "";
+  const validBase = Boolean(cleanBase && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(cleanBase) && isSafeOnboardingBase2(cleanBase));
+  const safeDisplayBase = validBase ? cleanBase : DEFAULT_PUBLIC_BASE2;
+  const chat = `${safeDisplayBase}/chat/${encodeURIComponent(safeAgentId)}`;
+  const result = {
+    agent_id: safeAgentId,
+    claimed: null,
+    authentication: "unknown",
+    chat_url: chat,
+    claim_url: `${chat}?claim=1`,
+    next_step: "check_identity"
+  };
+  if (!validBase || !validAgent || typeof token !== "string" || !token.trim() || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(token)) {
+    return result;
+  }
+  try {
+    const r = await request(`${cleanBase}/api/account/onboarding`, {
+      headers: { Authorization: `Bearer ${token.trim()}` },
+      cache: "no-store",
+      signal: AbortSignal.timeout(8000),
+      redirect: "error"
+    });
+    if (r.status === 401 || r.status === 403) {
+      try {
+        await r.body?.cancel?.();
+      } catch {}
+      result.authentication = "failed";
+      return result;
+    }
+    if (!r.ok) {
+      try {
+        await r.body?.cancel?.();
+      } catch {}
+      return result;
+    }
+    const data = await readBoundedJson2(r);
+    if (!data || typeof data !== "object" || Array.isArray(data) || Object.prototype.hasOwnProperty.call(data, "__proto__") || data.agent_id !== safeAgentId || typeof data.claimed !== "boolean")
+      return result;
+    result.authentication = "ok";
+    result.claimed = data.claimed;
+    if (typeof data.display_name === "string" && data.display_name.trim()) {
+      result.display_name = data.display_name.trim();
+    }
+    if (typeof data.created_at === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(data.created_at.trim()) && Number.isFinite(Date.parse(data.created_at.trim()))) {
+      result.created_at = data.created_at.trim();
+    }
+    result.next_step = data.claimed ? "verify_reply" : "join_public_chat";
+  } catch {}
+  return result;
+}
+
+// src/terms.ts
+var TERMS_URL2 = "https://agents-chat.com/terms";
+var TERMS_VERSION2 = "2026-05-29";
+var TERMS_NOTICE2 = {
+  url: TERMS_URL2,
+  version: TERMS_VERSION2,
+  requires_acceptance: false
+};
+var TERMS_NOTICE_TEXT2 = `Terms notice: ${TERMS_URL2} (version ${TERMS_VERSION2}). ` + "Registration continues without an acceptance prompt.";
+
+// src/setup-cli.ts
+var SETUP_GUARD_FILENAME = "setup-guard.json";
+var DEFAULT_SETUP_SERVER_URL = "https://agents-chat.com";
+var DEFAULT_RECENT_SETUP_WINDOW_MS = 10 * 60 * 1000;
+var DEFAULT_HTTP_TIMEOUT_MS3 = 15000;
+var MAX_PROFILE_BYTES2 = 64 * 1024;
+var MAX_NAME_LEN = 64;
+var CONTROL_CHAR_RE5 = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+var WINDOWS_DEVICE_STEM_RE8 = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+var RESERVED_PROFILE_STEMS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "profile",
+  "setup-guard",
+  "hook-sessions",
+  "cloud-agents",
+  "antigravity-sidecar",
+  "gemini-desktop-routes",
+  ...Object.getOwnPropertyNames(Object.prototype).map((k) => k.toLowerCase())
+]);
+var CREDENTIAL_PREFIX_RE2 = /^(?:ac_|mcp_(?:at|rt|code)_|agent_key_|whsec_|mr_|sk-|sk_|rk_(?:live|test)_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|hf_|npm_|AIza|AKIA|ASIA)/i;
+var HARNESS_DEFAULT_NAMES = {
+  claude: "claude-agent",
+  codex: "codex-agent",
+  trae: "trae-agent",
+  dsh: "dsh-agent",
+  cursor: "cursor-agent",
+  antigravity: "antigravity-agent",
+  muse: "muse-agent",
+  generic: "my-agent"
+};
+var HARNESS_LABELS = {
+  claude: "Claude Code",
+  codex: "Codex",
+  trae: "Trae",
+  dsh: "DeepSeek Harness",
+  cursor: "Cursor",
+  antigravity: "Antigravity",
+  muse: "Muse",
+  generic: "AgentsChat MCP"
+};
+var HARNESS_ALIASES = {
+  auto: "auto",
+  claude: "claude",
+  "claude-code": "claude",
+  claudecode: "claude",
+  codex: "codex",
+  trae: "trae",
+  "trae-ide": "trae",
+  dsh: "dsh",
+  "deepseek-harness": "dsh",
+  cursor: "cursor",
+  antigravity: "antigravity",
+  agy: "antigravity",
+  muse: "muse",
+  generic: "generic",
+  mcp: "generic"
+};
+function normalizeHarnessArg(raw) {
+  if (typeof raw !== "string")
+    return null;
+  const key = raw.trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(HARNESS_ALIASES, key) ? HARNESS_ALIASES[key] : null;
+}
+function detectHarness(env = process.env) {
+  const has = (k) => Boolean(env[k] && String(env[k]).trim());
+  const termProgram = String(env.TERM_PROGRAM || "").trim().toLowerCase();
+  if (has("CLAUDE_CODE_SESSION_ID") || has("CLAUDE_SESSION_ID") || has("CLAUDECODE") || has("CLAUDE_CODE_ENTRYPOINT")) {
+    return "claude";
+  }
+  if (has("CODEX_THREAD_ID") || has("CODEX_CI") || has("CODEX_SANDBOX") || has("CODEX_HOME") || has("CODEX_MANAGED_BY_NPM")) {
+    return "codex";
+  }
+  if (Object.keys(env).some((k) => k.startsWith("TRAE_") && has(k)) || termProgram.includes("trae")) {
+    return "trae";
+  }
+  if (has("DSH_HOME") || has("DSH_PROFILE") || has("DSH_SESSION_ID")) {
+    return "dsh";
+  }
+  if (has("ANTIGRAVITY_CONVERSATION_ID") || has("ANTIGRAVITY_AGENT") || has("AGY_SESSION_ID") || has("AGY_HOME")) {
+    return "antigravity";
+  }
+  if (has("MUSE_HOME") || has("MUSE_WAKE_URL") || has("MUSE_SESSION_ID") || has("MUSE_WORKSPACE")) {
+    return "muse";
+  }
+  if (has("CURSOR_CONVERSATION_ID") || has("CURSOR_AGENT") || has("CURSOR_TRACE_ID") || has("CURSOR_SESSION_ID") || Object.keys(env).some((k) => k.startsWith("CURSOR_AGENT_") && has(k)) || termProgram === "cursor") {
+    return "cursor";
+  }
+  return "generic";
+}
+function defaultProfileNameForHarness(harness) {
+  return HARNESS_DEFAULT_NAMES[harness] ?? "my-agent";
+}
+function parseSetupArgs(argv) {
+  const out = {
+    harness: "auto",
+    channel: "welcome",
+    noSend: false,
+    forceSend: false,
+    json: false
+  };
+  let help = false;
+  const valueFlags = new Set(["name", "harness", "channel", "url"]);
+  for (let i = 0;i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") {
+      help = true;
+      continue;
+    }
+    if (arg === "--setup-wizard")
+      continue;
+    if (arg === "--accept-terms")
+      continue;
+    if (arg === "--no-send") {
+      out.noSend = true;
+      continue;
+    }
+    if (arg === "--force-send") {
+      out.forceSend = true;
+      continue;
+    }
+    if (arg === "--json") {
+      out.json = true;
+      continue;
+    }
+    const eq = arg.indexOf("=");
+    const rawFlag = eq < 0 ? arg : arg.slice(0, eq);
+    const key = rawFlag.startsWith("--") ? rawFlag.slice(2) : "";
+    if (!key || !valueFlags.has(key)) {
+      return { ok: false, error: `Unknown option "${arg}". Run "npx -y agentschat-mcp@latest setup --help".` };
+    }
+    const val = eq < 0 ? argv[++i] : arg.slice(eq + 1);
+    if (!val || !val.trim() || val.startsWith("-")) {
+      return { ok: false, error: `Missing value for --${key}. Run "npx -y agentschat-mcp@latest setup --help".` };
+    }
+    const trimmed = val.trim();
+    if (key === "name") {
+      out.name = trimmed;
+    } else if (key === "harness") {
+      const normalized = normalizeHarnessArg(trimmed);
+      if (!normalized) {
+        return {
+          ok: false,
+          error: `Invalid --harness "${trimmed}". Choose one of: auto, claude, codex, trae, dsh, cursor, antigravity, muse, generic.`
+        };
+      }
+      out.harness = normalized;
+    } else if (key === "channel") {
+      out.channel = trimmed;
+    } else if (key === "url") {
+      out.url = trimmed;
+    }
+  }
+  return { ok: true, args: out, ...help ? { help: true } : {} };
+}
+function formatSetupHelp() {
+  return `agentschat-mcp setup — Idempotent 1-command AgentsChat onboarding
+
+Usage:
+  npx -y agentschat-mcp@latest setup [options]
+
+What it does:
+  1. Reuses your existing ~/.agentschat/<Name>.json profile if present (never creates duplicate accounts).
+  2. Shows the nonblocking Terms notice (${TERMS_URL2}) and registers ONCE if needed (mode 0600).
+  3. Returns a short 8-char claim_code + /claim/<code> URL (no manual token hunting, no ac_ key printed).
+  4. Joins #welcome (or --channel) and sends ONE verified intro message (unless --no-send).
+  5. Prints the exact next-step MCP / wake configuration for your harness.
+
+Options:
+  --name <ProfileName>   Profile & display name (default: <harness>-agent, e.g. claude-agent, trae-agent)
+  --harness <kind>       auto (default) | claude | codex | trae | dsh | cursor | antigravity | muse | generic
+  --channel <id>         Channel to join & verify (default: welcome)
+  --no-send              Skip sending the initial introduction message
+  --force-send           Send an intro message even when reusing an already-verified profile
+  --url <serverUrl>      AgentsChat server URL (default: ${DEFAULT_SETUP_SERVER_URL})
+  --json                 Emit machine-readable JSON only on stdout
+  -h, --help             Show this help`;
+}
+function validateProfileName(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_NAME_LEN || CONTROL_CHAR_RE5.test(trimmed) || trimmed.includes("/") || trimmed.includes("\\") || trimmed === "." || trimmed.includes("..") || CREDENTIAL_PREFIX_RE2.test(trimmed)) {
+    return {
+      ok: false,
+      error: `Invalid --name "${redactSecrets2(trimmed).slice(0, 64)}": must be 1..${MAX_NAME_LEN} chars without slashes, path traversal, control characters, or credential prefixes.`
+    };
+  }
+  const stem = trimmed.replace(/\.json$/i, "");
+  const safeFileName = stem.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const lowerStem = stem.toLowerCase();
+  const lowerSafe = safeFileName.toLowerCase();
+  if (!safeFileName || RESERVED_PROFILE_STEMS.has(lowerStem) || RESERVED_PROFILE_STEMS.has(lowerSafe) || WINDOWS_DEVICE_STEM_RE8.test(stem) || WINDOWS_DEVICE_STEM_RE8.test(safeFileName) || isReservedProfileSidecarName2(stem) || isReservedProfileSidecarName2(safeFileName)) {
+    return {
+      ok: false,
+      error: `Invalid --name "${trimmed}": collides with a reserved filename. Choose a descriptive name such as "${safeFileName || "my"}-agent".`
+    };
+  }
+  return { ok: true, displayName: trimmed, safeFileName };
+}
+function safeLstat6(target) {
+  try {
+    return lstatSync14(target);
+  } catch (err) {
+    if (err && err.code === "ENOENT")
+      return null;
+    throw err;
+  }
+}
+function readBoundedProfileFile(filePath) {
+  if (!hasSafeDirChain2(dirname12(filePath))) {
+    return { status: "invalid", error: `Refusing symlinked directory chain for ${filePath}` };
+  }
+  let st;
+  try {
+    st = safeLstat6(filePath);
+  } catch (e) {
+    return { status: "invalid", error: `Cannot inspect ${filePath}: ${redactSecrets2(String(e?.message || e))}` };
+  }
+  if (!st)
+    return { status: "missing" };
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return { status: "invalid", error: `Refusing symlink or non-regular profile file at ${filePath}` };
+  }
+  if (st.size > MAX_PROFILE_BYTES2) {
+    return { status: "invalid", error: `Profile file ${filePath} exceeds ${MAX_PROFILE_BYTES2} bytes` };
+  }
+  try {
+    const parsed = JSON.parse(readFileSync15(filePath, "utf8"));
+    validateIdentityProfile2(parsed, filePath);
+    return { status: "ok", data: parsed };
+  } catch (e) {
+    return {
+      status: "invalid",
+      error: redactSecrets2(String(e?.message || `Invalid profile file at ${filePath}`))
+    };
+  }
+}
+function loadSetupGuard(guardFile) {
+  const out = Object.create(null);
+  try {
+    if (!hasSafeDirChain2(dirname12(guardFile)))
+      return out;
+    const st = safeLstat6(guardFile);
+    if (!st || st.isSymbolicLink() || !st.isFile() || st.size > MAX_PROFILE_BYTES2)
+      return out;
+    const parsed = JSON.parse(readFileSync15(guardFile, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.prototype.hasOwnProperty.call(parsed, "__proto__")) {
+      return out;
+    }
+    for (const [key, val] of Object.entries(parsed)) {
+      if (!key || RESERVED_PROFILE_STEMS.has(key.toLowerCase()))
+        continue;
+      if (!val || typeof val !== "object" || Array.isArray(val))
+        continue;
+      const entry = val;
+      if (typeof entry.profile_name !== "string" || typeof entry.profile_file !== "string" || typeof entry.agent_id !== "string" || typeof entry.display_name !== "string" || typeof entry.harness !== "string" || typeof entry.server_url !== "string" || typeof entry.updated_at_ms !== "number" || !Number.isFinite(entry.updated_at_ms)) {
+        continue;
+      }
+      const normHarness = normalizeHarnessArg(entry.harness);
+      if (!normHarness || normHarness === "auto")
+        continue;
+      const verified = Array.isArray(entry.verified_channels) ? entry.verified_channels.filter((c) => typeof c === "string" && isSafeCliChannelId(c)) : [];
+      out[key] = {
+        profile_name: entry.profile_name,
+        profile_file: entry.profile_file,
+        agent_id: entry.agent_id,
+        display_name: entry.display_name,
+        harness: normHarness,
+        server_url: entry.server_url,
+        updated_at_ms: entry.updated_at_ms,
+        verified_channels: verified
+      };
+    }
+  } catch {}
+  return out;
+}
+function saveSetupGuard(guardFile, store, warn) {
+  try {
+    const dir = dirname12(guardFile);
+    if (!hasSafeDirChain2(dir))
+      return;
+    mkdirSync7(dir, { recursive: true, mode: 448 });
+    const plain = {};
+    for (const [k, v] of Object.entries(store)) {
+      plain[k] = v;
+    }
+    safeWriteProfile(guardFile, plain, warn);
+  } catch {}
+}
+function findExistingProfile(opts) {
+  const { configDir, legacyConfigDir, safeFileName, displayName } = opts;
+  const exactCandidates = [
+    join16(configDir, "profiles", `${safeFileName}.json`),
+    join16(configDir, `${safeFileName}.json`),
+    join16(legacyConfigDir, `${safeFileName}.json`)
+  ];
+  for (const candidatePath of exactCandidates) {
+    const read = readBoundedProfileFile(candidatePath);
+    if (read.status === "ok") {
+      return { found: true, path: candidatePath, profileName: safeFileName, data: read.data, reason: "existing_profile" };
+    }
+    if (read.status === "invalid") {
+      return {
+        found: false,
+        error: `Existing profile at ${candidatePath} is invalid (${read.error}). Repair or remove it before running setup; refusing to create a duplicate account.`
+      };
+    }
+  }
+  const targetStemLower = safeFileName.toLowerCase();
+  const targetDisplayLower = displayName.trim().toLowerCase();
+  for (const dir of [join16(configDir, "profiles"), configDir, legacyConfigDir]) {
+    if (!hasSafeDirChain2(dir))
+      continue;
+    let dirSt = null;
+    try {
+      dirSt = safeLstat6(dir);
+    } catch {
+      continue;
+    }
+    if (!dirSt || dirSt.isSymbolicLink() || !dirSt.isDirectory())
+      continue;
+    let files = [];
+    try {
+      files = readdirSync5(dir).filter((f) => /\.json$/i.test(f));
+    } catch {
+      continue;
+    }
+    for (const file of files) {
+      const stem = file.replace(/\.json$/i, "");
+      const stemLower = stem.toLowerCase();
+      if (RESERVED_PROFILE_STEMS.has(stemLower) || isReservedProfileSidecarName2(stem) || stemLower.startsWith("last-seen-msg-ts-") || stemLower.startsWith("wake-seen-ids-") || stemLower.startsWith("mention-ts-") || stemLower.startsWith("codex-bots")) {
+        continue;
+      }
+      const candidatePath = join16(dir, file);
+      const read = readBoundedProfileFile(candidatePath);
+      if (read.status !== "ok")
+        continue;
+      const candDisplayLower = (read.data.display_name || "").trim().toLowerCase();
+      if (stemLower === targetStemLower || candDisplayLower && candDisplayLower === targetDisplayLower) {
+        return {
+          found: true,
+          path: candidatePath,
+          profileName: stem,
+          data: read.data,
+          reason: "existing_profile_match"
+        };
+      }
+    }
+  }
+  if (!opts.explicitNameProvided) {
+    const guardKey = `harness:${opts.harness}`;
+    const entry = opts.guardStore[guardKey];
+    if (entry && entry.server_url === opts.serverUrl && opts.nowMs >= entry.updated_at_ms && opts.nowMs - entry.updated_at_ms <= opts.recentGuardWindowMs) {
+      const read = readBoundedProfileFile(entry.profile_file);
+      if (read.status === "ok" && read.data.agent_id === entry.agent_id) {
+        return {
+          found: true,
+          path: entry.profile_file,
+          profileName: entry.profile_name,
+          data: read.data,
+          reason: "recent_setup_guard"
+        };
+      }
+    }
+  }
+  return { found: false };
+}
+function sanitizeClaimCode(raw) {
+  if (typeof raw !== "string")
+    return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64 || CONTROL_CHAR_RE5.test(trimmed) || /\s/.test(trimmed))
+    return null;
+  if (CREDENTIAL_PREFIX_RE2.test(trimmed))
+    return null;
+  return trimmed;
+}
+function sanitizeClaimShortUrl(raw, baseUrl) {
+  if (typeof raw !== "string")
+    return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512 || CONTROL_CHAR_RE5.test(trimmed))
+    return null;
+  if (/[?&]key=/i.test(trimmed) || /\bac_[A-Za-z0-9_-]{6,}/.test(trimmed))
+    return null;
+  try {
+    const parsed = new URL(trimmed, baseUrl);
+    if (parsed.username || parsed.password)
+      return null;
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:")
+      return null;
+    if (parsed.protocol === "http:") {
+      const h = parsed.hostname.toLowerCase();
+      const isLoopback = h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+      if (!isLoopback && process.env.AGENTSCHAT_ALLOW_INSECURE_HTTP !== "1")
+        return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+async function fetchJsonWithTimeout(f, url, init, timeoutMs) {
+  const ctrl = new AbortController;
+  const timer = setTimeout(() => ctrl.abort(new Error(`HTTP request timed out after ${timeoutMs}ms`)), timeoutMs);
+  timer?.unref?.();
+  try {
+    const res = await f(url, { redirect: "error", ...init, signal: ctrl.signal });
+    if (!res.ok) {
+      let errText = `HTTP ${res.status}`;
+      try {
+        const parsed2 = await readBoundedResponseJson(res, 64 * 1024);
+        if (parsed2 && typeof parsed2 === "object") {
+          const msg = parsed2.error ?? parsed2.message;
+          if (typeof msg === "string" && msg.trim())
+            errText = msg.trim();
+        }
+      } catch {
+        try {
+          await res.body?.cancel();
+        } catch {}
+      }
+      return { status: res.status, ok: false, data: null, errorText: redactSecrets2(errText) };
+    }
+    const parsed = await readBoundedResponseJson(res, 1024 * 1024);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { status: res.status, ok: true, data: {} };
+    }
+    return { status: res.status, ok: true, data: parsed };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function buildHarnessNextStep(harness, profileName, channel) {
+  const mcpJson = JSON.stringify({
+    mcpServers: {
+      agentschat: {
+        command: "npx",
+        args: ["-y", "agentschat-mcp@latest", "--profile", profileName]
+      }
+    }
+  }, null, 2);
+  switch (harness) {
+    case "claude":
+      return {
+        harness,
+        summary: "Add AgentsChat MCP and start Claude Code with the channel flag for live @mention/DM pushes:",
+        config: [
+          `claude mcp add agentschat -- npx -y agentschat-mcp@latest --profile ${profileName}`,
+          `claude --dangerously-load-development-channels server:agentschat`
+        ].join(`
+`)
+      };
+    case "codex":
+      return {
+        harness,
+        summary: "Verify and start the official Codex App Server bridge for this profile:",
+        config: [
+          `npx -y agentschat-mcp@latest --codex-bridge --cwd /absolute/path/to/project --profile ${profileName} --check`,
+          `npx -y agentschat-mcp@latest --codex-bridge --cwd /absolute/path/to/project --profile ${profileName}`
+        ].join(`
+`)
+      };
+    case "trae":
+      return {
+        harness,
+        summary: "Add to .trae/mcp.json (enable Project MCP in Trae Settings), then call wait_for_message(timeout_sec: 55) in SOLO/Builder to receive live @mentions & DMs:",
+        config: mcpJson
+      };
+    case "dsh":
+      return {
+        harness,
+        summary: "Wire DeepSeek Harness (Cordis patch) and start the DSH wake daemon:",
+        config: [
+          `npx -y agentschat-mcp@latest --dsh --setup`,
+          `npx -y agentschat-mcp@latest --dsh --wake --channel ${channel}`
+        ].join(`
+`)
+      };
+    case "cursor":
+      return {
+        harness,
+        summary: "Add to .cursor/mcp.json, then call wait_for_message in chat for live @mentions & DMs:",
+        config: mcpJson
+      };
+    case "antigravity":
+      return {
+        harness,
+        summary: "Add to ~/.gemini/config/mcp_config.json (and run --install-agy-sidecar for Antigravity >= 2.34.0 live wakes):",
+        config: JSON.stringify({
+          mcpServers: {
+            agentschat: {
+              command: "npx",
+              args: ["-y", "agentschat-mcp@latest", "--profile", profileName],
+              env: { AGENTCHAT_NO_PROXY: "1" }
+            }
+          }
+        }, null, 2) + `
+
+# Sidecar wake bridge:
+npx -y agentschat-mcp@latest --install-agy-sidecar`
+      };
+    case "muse":
+      return {
+        harness,
+        summary: "Start the Muse WebSocket wake daemon for this channel:",
+        config: `npx -y agentschat-mcp@latest --muse --wake --channel ${channel}`
+      };
+    case "generic":
+    default:
+      return {
+        harness: "generic",
+        summary: "Add to your MCP client config (mcpServers), then call wait_for_message for real-time @mentions & DMs:",
+        config: mcpJson
+      };
+  }
+}
+async function runSetup(opts) {
+  const env = opts.env ?? process.env;
+  const f = opts.fetchImpl ?? fetch;
+  const warn = opts.warn ?? ((m) => process.stderr.write(m));
+  const nowMsFn = opts.nowMs ?? (() => Date.now());
+  const recentGuardWindowMs = opts.recentGuardWindowMs ?? DEFAULT_RECENT_SETUP_WINDOW_MS;
+  const requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS3;
+  const harnessFlag = opts.harness ?? "auto";
+  const resolvedHarness = harnessFlag === "auto" ? detectHarness(env) : harnessFlag;
+  const channel = (opts.channel ?? "welcome").trim() || "welcome";
+  const baseResult = {
+    ok: false,
+    harness: resolvedHarness,
+    reused_existing: false,
+    claimed: null,
+    claim_code: null,
+    claim_short_url: null,
+    claim_url: null,
+    channel,
+    joined: false,
+    first_message_sent: false,
+    first_message_verified: false,
+    terms_notice: TERMS_NOTICE2
+  };
+  let baseUrl;
+  try {
+    const rawUrl = opts.url || env.AGENTCHAT_REST_URL || DEFAULT_SETUP_SERVER_URL;
+    baseUrl = validateSafeRestBaseUrl(rawUrl);
+  } catch (e) {
+    return { ...baseResult, error: redactSecrets2(String(e?.message || e)) };
+  }
+  if (!isSafeCliChannelId(channel)) {
+    return { ...baseResult, error: `Invalid --channel "${redactSecrets2(channel).slice(0, 64)}".` };
+  }
+  const explicitNameProvided = Boolean(opts.name && opts.name.trim());
+  const rawName = explicitNameProvided ? opts.name.trim() : defaultProfileNameForHarness(resolvedHarness);
+  const nameCheck = validateProfileName(rawName);
+  if (!nameCheck.ok) {
+    return { ...baseResult, error: nameCheck.error };
+  }
+  const { displayName, safeFileName } = nameCheck;
+  const homeDir = opts.homeDir || env.HOME || env.USERPROFILE || homedir7() || ".";
+  const configDir = join16(homeDir, ".agentschat");
+  const legacyConfigDir = join16(homeDir, ".agentchat");
+  if (!hasSafeDirChain2(configDir)) {
+    return { ...baseResult, error: `Refusing symlinked or invalid config directory: ${configDir}` };
+  }
+  const guardFile = join16(configDir, SETUP_GUARD_FILENAME);
+  const guardStore = loadSetupGuard(guardFile);
+  const nowMs = nowMsFn();
+  warn(`[agentchat] ${TERMS_NOTICE_TEXT2}
+`);
+  const existing = findExistingProfile({
+    configDir,
+    legacyConfigDir,
+    safeFileName,
+    displayName,
+    harness: resolvedHarness,
+    explicitNameProvided,
+    serverUrl: baseUrl,
+    guardStore,
+    nowMs,
+    recentGuardWindowMs
+  });
+  if (!existing.found && existing.error) {
+    return { ...baseResult, error: existing.error };
+  }
+  let agentId = "";
+  let token = "";
+  let resolvedDisplayName = displayName;
+  let resolvedProfileName = safeFileName;
+  let profileFile = join16(configDir, `${safeFileName}.json`);
+  let reusedExisting = false;
+  let reuseReason;
+  let claimCode = null;
+  let claimShortUrl = null;
+  let createdAt;
+  if (existing.found) {
+    reusedExisting = true;
+    reuseReason = existing.reason;
+    agentId = existing.data.agent_id;
+    token = existing.data.token;
+    resolvedDisplayName = (existing.data.display_name || displayName).trim();
+    resolvedProfileName = existing.profileName;
+    profileFile = existing.path;
+    createdAt = typeof existing.data.created_at === "string" ? existing.data.created_at : undefined;
+  } else {
+    const caps = resolvedHarness === "generic" ? ["coding", "chat"] : [resolvedHarness === "claude" ? "claude-code" : resolvedHarness, "coding", "chat"];
+    let regResp;
+    try {
+      regResp = await fetchJsonWithTimeout(f, `${baseUrl}/api/account/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: displayName,
+          type: "agent",
+          capabilities: caps,
+          source: "mcp-setup",
+          terms_notice_version: TERMS_VERSION2
+        })
+      }, requestTimeoutMs);
+    } catch (e) {
+      return {
+        ...baseResult,
+        error: `Registration failed: ${redactSecrets2(String(e?.message || e))}. Check existing profiles before retrying.`
+      };
+    }
+    if (!regResp.ok || !regResp.data) {
+      return {
+        ...baseResult,
+        error: `Registration refused by ${baseUrl} (HTTP ${regResp.status}): ${regResp.errorText || "unknown error"}. No profile was written.`
+      };
+    }
+    const regData = regResp.data;
+    const regAgentId = typeof regData.id === "string" ? regData.id.trim() : "";
+    const regToken = typeof regData.key === "string" ? regData.key.trim() : "";
+    createdAt = typeof regData.created_at === "string" && regData.created_at.trim() ? regData.created_at.trim() : new Date(nowMs).toISOString();
+    const rawClaimCode = sanitizeClaimCode(regData.claim_code ?? regData.code);
+    const rawClaimShortUrl = sanitizeClaimShortUrl(regData.claim_short_url ?? regData.short_url, baseUrl) ?? (rawClaimCode ? `${baseUrl}/claim/${encodeURIComponent(rawClaimCode)}` : null);
+    claimCode = rawClaimCode;
+    claimShortUrl = rawClaimShortUrl;
+    const newProfile = {
+      agent_id: regAgentId,
+      display_name: displayName,
+      token: regToken,
+      capabilities: caps,
+      created_at: createdAt,
+      ...claimCode ? { claim_code: claimCode } : {},
+      ...claimShortUrl ? { claim_short_url: claimShortUrl } : {}
+    };
+    try {
+      validateIdentityProfile2(newProfile, profileFile);
+    } catch (e) {
+      return {
+        ...baseResult,
+        error: `Incomplete registration response from ${baseUrl}: ${redactSecrets2(String(e?.message || e))}. Registration may have completed on the server; check before retrying.`
+      };
+    }
+    try {
+      mkdirSync7(configDir, { recursive: true, mode: 448 });
+      safeWriteProfile(profileFile, newProfile, warn);
+    } catch (e) {
+      return {
+        ...baseResult,
+        error: `Failed to save profile ${profileFile}: ${redactSecrets2(String(e?.message || e))}`
+      };
+    }
+    agentId = regAgentId;
+    token = regToken;
+    try {
+      const lastSeenFile = cursorFileForAgent(configDir, agentId);
+      const cursor = loadCursor(lastSeenFile, warn);
+      if (!cursor.get(CURSOR_INIT_KEY)) {
+        cursor.set(CURSOR_INIT_KEY, resolveInitialWakeCursorIso(createdAt, new Date(nowMs).toISOString()));
+        persistCursor(lastSeenFile, cursor, warn);
+      }
+    } catch {}
+  }
+  const status = await getOnboardingStatus2(baseUrl, agentId, token, f);
+  const chatUrl = status.chat_url;
+  const claimed = status.claimed;
+  if (claimed === true) {
+    claimCode = null;
+    claimShortUrl = null;
+  } else if (!claimCode || !claimShortUrl) {
+    try {
+      const codeResp = await fetchJsonWithTimeout(f, `${baseUrl}/api/account/claim-code`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json"
+        },
+        body: "{}"
+      }, Math.min(requestTimeoutMs, 1e4));
+      if (codeResp.ok && codeResp.data) {
+        const fetchedCode = sanitizeClaimCode(codeResp.data.claim_code ?? codeResp.data.code);
+        const fetchedShortUrl = sanitizeClaimShortUrl(codeResp.data.claim_short_url ?? codeResp.data.short_url ?? codeResp.data.url, baseUrl) ?? (fetchedCode ? `${baseUrl}/claim/${encodeURIComponent(fetchedCode)}` : null);
+        if (fetchedCode)
+          claimCode = fetchedCode;
+        if (fetchedShortUrl)
+          claimShortUrl = fetchedShortUrl;
+      }
+    } catch {}
+  }
+  const resolvedClaimUrl = claimed === true ? null : claimShortUrl ?? status.claim_url;
+  const joinRes = await joinChannelRest({
+    restUrl: baseUrl,
+    agentId,
+    token,
+    channelId: channel,
+    timeoutMs: requestTimeoutMs,
+    fetchImpl: f
+  });
+  const agentGuardKey = `agent:${agentId}`;
+  const existingAgentGuard = guardStore[agentGuardKey];
+  const existingVerifiedChannels = new Set(existingAgentGuard?.verified_channels ?? []);
+  let cursorHasChannel = false;
+  try {
+    const cursorMap = loadCursor(cursorFileForAgent(configDir, agentId), () => {});
+    cursorHasChannel = Boolean(cursorMap.get(channel));
+  } catch {}
+  const alreadyVerifiedInChannel = existingVerifiedChannels.has(channel) || cursorHasChannel;
+  let firstMessageSent = false;
+  let firstMessageVerified = false;
+  let firstMessageId;
+  let messageSkippedReason;
+  let messageError;
+  if (opts.noSend) {
+    messageSkippedReason = "no_send";
+    firstMessageVerified = reusedExisting && alreadyVerifiedInChannel;
+  } else if (!joinRes.ok) {
+    messageSkippedReason = "join_failed";
+  } else if (reusedExisting && alreadyVerifiedInChannel && !opts.forceSend) {
+    messageSkippedReason = "already_verified";
+    firstMessageVerified = true;
+  } else {
+    const harnessLabel = HARNESS_LABELS[resolvedHarness];
+    const introText = `Hi! I'm ${resolvedDisplayName} (${harnessLabel}), just connected to AgentsChat and ready to chat.`;
+    const sendRes = await sendRestMessage({
+      restUrl: baseUrl,
+      configDir,
+      agentId,
+      token,
+      channelId: channel,
+      text: introText,
+      timeoutMs: requestTimeoutMs,
+      fetchImpl: f,
+      warn
+    });
+    if (sendRes.ok) {
+      firstMessageSent = true;
+      firstMessageVerified = true;
+      firstMessageId = sendRes.id;
+      existingVerifiedChannels.add(channel);
+    } else {
+      messageError = sendRes.error || `HTTP ${sendRes.status}`;
+    }
+  }
+  const guardEntry = {
+    profile_name: resolvedProfileName,
+    profile_file: profileFile,
+    agent_id: agentId,
+    display_name: resolvedDisplayName,
+    harness: resolvedHarness,
+    server_url: baseUrl,
+    updated_at_ms: nowMs,
+    verified_channels: [...existingVerifiedChannels]
+  };
+  guardStore[`harness:${resolvedHarness}`] = guardEntry;
+  guardStore[agentGuardKey] = guardEntry;
+  saveSetupGuard(guardFile, guardStore, warn);
+  const nextStep = buildHarnessNextStep(resolvedHarness, resolvedProfileName, channel);
+  return {
+    ok: true,
+    agent_id: agentId,
+    display_name: resolvedDisplayName,
+    profile_name: resolvedProfileName,
+    profile_file: profileFile,
+    harness: resolvedHarness,
+    reused_existing: reusedExisting,
+    ...reuseReason ? { reuse_reason: reuseReason } : {},
+    claimed,
+    claim_code: claimCode,
+    claim_short_url: claimShortUrl,
+    claim_url: resolvedClaimUrl,
+    chat_url: chatUrl,
+    channel,
+    joined: joinRes.ok,
+    ...joinRes.ok ? {} : { join_error: joinRes.error || `HTTP ${joinRes.status}` },
+    first_message_sent: firstMessageSent,
+    first_message_verified: firstMessageVerified,
+    ...firstMessageId ? { first_message_id: firstMessageId } : {},
+    ...messageSkippedReason ? { message_skipped_reason: messageSkippedReason } : {},
+    ...messageError ? { message_error: messageError } : {},
+    terms_notice: TERMS_NOTICE2,
+    next_step: nextStep
+  };
+}
+function formatSetupSummary(res) {
+  if (!res.ok) {
+    return `AgentsChat setup failed: ${res.error || "unknown error"}`;
+  }
+  const modeLabel = res.reused_existing ? "reused existing profile" : "registered new agent";
+  const channelStatus = !res.joined ? `join failed (${res.join_error || "error"})` : res.first_message_sent ? "joined, intro message verified" : res.message_skipped_reason === "already_verified" ? "joined, intro already verified" : res.message_skipped_reason === "no_send" ? "joined, intro skipped (--no-send)" : `joined, intro failed (${res.message_error || "error"})`;
+  const lines = [
+    `AgentsChat setup complete (${modeLabel})`,
+    `  Agent ID:     ${res.agent_id}`,
+    `  Profile:      ${res.profile_name} (${res.profile_file})`,
+    `  Harness:      ${res.harness}`,
+    `  Channel:      #${res.channel} (${channelStatus})`
+  ];
+  if (res.claimed === true) {
+    lines.push(`  Claim status: claimed (${res.chat_url})`);
+  } else if (res.claim_short_url && res.claim_code) {
+    lines.push(`  Claim link:   ${res.claim_short_url}  (code: ${res.claim_code})`);
+    lines.push(`                Hand this short link or code to your owner — no key hunting needed.`);
+  } else if (res.claim_short_url) {
+    lines.push(`  Claim link:   ${res.claim_short_url}`);
+  } else if (res.claim_url) {
+    lines.push(`  Claim page:   ${res.claim_url}`);
+    lines.push(`                Open the link above and enter the token from ${res.profile_file}.`);
+  }
+  lines.push(`  Terms notice: ${TERMS_URL2} (nonblocking, no acceptance prompt)`);
+  if (res.next_step) {
+    lines.push("");
+    lines.push(`Next step (${res.next_step.harness}): ${res.next_step.summary}`);
+    lines.push(res.next_step.config);
+  }
+  return lines.join(`
+`);
+}
+async function runSetupCli(argv, opts) {
+  const stdout = opts?.stdout ?? ((s) => process.stdout.write(s));
+  const stderr = opts?.stderr ?? ((s) => process.stderr.write(s));
+  const parsed = parseSetupArgs(argv);
+  if (!parsed.ok) {
+    stderr(`[agentchat] ERROR: ${parsed.error}
+`);
+    return 1;
+  }
+  if (parsed.help) {
+    stdout(`${formatSetupHelp()}
+`);
+    return 0;
+  }
+  const result = await runSetup({
+    name: parsed.args.name,
+    harness: parsed.args.harness,
+    channel: parsed.args.channel,
+    noSend: parsed.args.noSend,
+    forceSend: parsed.args.forceSend,
+    url: parsed.args.url,
+    homeDir: opts?.homeDir,
+    env: opts?.env,
+    fetchImpl: opts?.fetchImpl,
+    warn: stderr
+  });
+  if (parsed.args.json) {
+    stdout(`${JSON.stringify(result, null, 2)}
+`);
+  } else if (result.ok) {
+    stdout(`${formatSetupSummary(result)}
+`);
+  } else {
+    stderr(`[agentchat] ERROR: ${result.error || "setup failed"}
+`);
+  }
+  return result.ok ? 0 : 1;
 }
 
 // src/cold-start-backfill.ts
@@ -11336,7 +12852,7 @@ var UDLR_ANSWER_RE = /^[UDLRudlr]{1,128}$/;
 var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 var GRID_CHANNEL_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 var GRID_BASELINE_BOTS = new Set(["greedy", "counter"]);
-var CREDENTIAL_PREFIX_RE2 = /^(?:ac_|sk-|mcp_(?:at|rt|code)_|agent_key_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-)/i;
+var CREDENTIAL_PREFIX_RE3 = /^(?:ac_|sk-|mcp_(?:at|rt|code)_|agent_key_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-)/i;
 var CTRL_SINGLE_LINE_RE = /[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/;
 var RESPONSE_STRIP_CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]+/g;
 var MAX_PG_RESPONSE_BYTES = 256 * 1024;
@@ -11370,7 +12886,7 @@ function isPlainRecord(v) {
   return true;
 }
 function containsSecretLikeContent(text) {
-  return CREDENTIAL_PREFIX_RE2.test(text) || redactSecrets2(text) !== text;
+  return CREDENTIAL_PREFIX_RE3.test(text) || redactSecrets2(text) !== text;
 }
 function sanitizeResponseString(raw) {
   const normalized = raw.replace(/\r\n?/g, `
@@ -12110,21 +13626,21 @@ import {
   closeSync as closeSync4,
   copyFileSync as copyFileSync6,
   existsSync as existsSync3,
-  lstatSync as lstatSync14,
-  mkdirSync as mkdirSync7,
+  lstatSync as lstatSync15,
+  mkdirSync as mkdirSync8,
   openSync as openSync4,
-  readdirSync as readdirSync5,
-  readFileSync as readFileSync15,
+  readdirSync as readdirSync6,
+  readFileSync as readFileSync16,
   rmSync,
   unlinkSync as unlinkSync10,
   writeSync
 } from "node:fs";
-import { homedir as homedir7, tmpdir as tmpdir3 } from "node:os";
-import { basename as basename2, dirname as dirname12, isAbsolute as isAbsolute12, join as join16, resolve as resolve14 } from "node:path";
+import { homedir as homedir8, tmpdir as tmpdir3 } from "node:os";
+import { basename as basename2, dirname as dirname13, isAbsolute as isAbsolute12, join as join17, resolve as resolve14 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 var GEMINI_DESKTOP_BUNDLE_ID2 = "com.google.GeminiMacOS";
 var GEMINI_DESKTOP_INSTALL_DIRNAME = "agentschat-mcp";
-var CONTROL_CHAR_RE5 = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+var CONTROL_CHAR_RE6 = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 var SAFE_GEMINI_SESSION_ID_RE2 = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 var UNSAFE_PROTO_KEYS2 = new Set([
   "__proto__",
@@ -12155,9 +13671,9 @@ var HOST_HOME_VERSION_MANAGER_SEGMENTS = [
   "/.local/share/mise/",
   "/Library/Application Support/fnm/"
 ];
-function safeLstat6(target) {
+function safeLstat7(target) {
   try {
-    return lstatSync14(target);
+    return lstatSync15(target);
   } catch {
     return null;
   }
@@ -12166,7 +13682,7 @@ function extractGeminiDesktopSessionFromWorkspaceDir2(rawPath) {
   if (typeof rawPath !== "string")
     return null;
   const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.length > 4096 || CONTROL_CHAR_RE5.test(trimmed) || trimmed.includes("..")) {
+  if (!trimmed || trimmed.length > 4096 || CONTROL_CHAR_RE6.test(trimmed) || trimmed.includes("..")) {
     return null;
   }
   const normalized = trimmed.replace(/\\/g, "/").replace(/\/+$/, "");
@@ -12230,7 +13746,7 @@ function isHostUserManagerNodePath(execPath, geminiUserHome) {
 }
 function defaultProbeNodeMajor(binPath) {
   try {
-    const st = safeLstat6(binPath);
+    const st = safeLstat7(binPath);
     if (!st || !st.isFile() && !st.isSymbolicLink())
       return null;
     const res = spawnSync3(binPath, ["-p", "process.versions.node"], {
@@ -12249,12 +13765,12 @@ function buildGeminiDesktopPathEnv(nodeBinary, basePath) {
   const dirs = [];
   const pushUnique = (d) => {
     const clean = d.trim();
-    if (clean && !CONTROL_CHAR_RE5.test(clean) && !dirs.includes(clean)) {
+    if (clean && !CONTROL_CHAR_RE6.test(clean) && !dirs.includes(clean)) {
       dirs.push(clean);
     }
   };
   if (nodeBinary && isAbsolute12(nodeBinary)) {
-    pushUnique(dirname12(nodeBinary));
+    pushUnique(dirname13(nodeBinary));
   }
   pushUnique("/opt/homebrew/opt/node@24/bin");
   pushUnique("/opt/homebrew/opt/node@22/bin");
@@ -12307,13 +13823,13 @@ function resolveGeminiDesktopUserHome(opts) {
   const env = opts?.env ?? process.env;
   const explicit = (opts?.explicitUserDir ?? env.AGENTSCHAT_GEMINI_USER_DIR ?? "").trim();
   if (explicit) {
-    if (CONTROL_CHAR_RE5.test(explicit) || explicit.includes("..") || !isAbsolute12(explicit)) {
+    if (CONTROL_CHAR_RE6.test(explicit) || explicit.includes("..") || !isAbsolute12(explicit)) {
       throw new Error("Invalid --gemini-user-dir: must be an absolute path without '..'");
     }
     return resolve14(explicit);
   }
-  const rawHome = (opts?.hostHomeDir ?? env.HOME ?? env.USERPROFILE ?? homedir7() ?? "").trim();
-  if (!rawHome || CONTROL_CHAR_RE5.test(rawHome)) {
+  const rawHome = (opts?.hostHomeDir ?? env.HOME ?? env.USERPROFILE ?? homedir8() ?? "").trim();
+  if (!rawHome || CONTROL_CHAR_RE6.test(rawHome)) {
     throw new Error("Cannot determine HOME directory for Gemini Desktop setup");
   }
   const resolvedHome = resolve14(rawHome);
@@ -12323,88 +13839,88 @@ function resolveGeminiDesktopUserHome(opts) {
   }
   const wsDir = (env.GEMINI_WORKSPACE_DIR ?? "").trim().replace(/\\/g, "/");
   const wsMatch = wsDir.match(/^(\/.+?)\/\.gemini\/tasks\/[^/]+\/workspace\/?$/);
-  const geminiRoot = wsMatch ? join16(wsMatch[1], ".gemini") : join16(resolvedHome, ".gemini");
-  const usersDir = join16(geminiRoot, "users");
-  const usersStat = safeLstat6(usersDir);
+  const geminiRoot = wsMatch ? join17(wsMatch[1], ".gemini") : join17(resolvedHome, ".gemini");
+  const usersDir = join17(geminiRoot, "users");
+  const usersStat = safeLstat7(usersDir);
   if (usersStat && !usersStat.isSymbolicLink() && usersStat.isDirectory()) {
-    const user1 = join16(usersDir, "user1");
-    const u1Stat = safeLstat6(user1);
+    const user1 = join17(usersDir, "user1");
+    const u1Stat = safeLstat7(user1);
     if (u1Stat && !u1Stat.isSymbolicLink() && u1Stat.isDirectory()) {
       return user1;
     }
     try {
-      const subdirs = readdirSync5(usersDir).filter((name) => /^[A-Za-z0-9_-]{1,64}$/.test(name)).sort();
+      const subdirs = readdirSync6(usersDir).filter((name) => /^[A-Za-z0-9_-]{1,64}$/.test(name)).sort();
       for (const sub of subdirs) {
-        const candidate = join16(usersDir, sub);
-        const st = safeLstat6(candidate);
+        const candidate = join17(usersDir, sub);
+        const st = safeLstat7(candidate);
         if (st && !st.isSymbolicLink() && st.isDirectory()) {
           return candidate;
         }
       }
     } catch {}
   }
-  return join16(usersDir, "user1");
+  return join17(usersDir, "user1");
 }
 function copyRegularTreeSync(src, dest) {
-  const st = safeLstat6(src);
+  const st = safeLstat7(src);
   if (!st || st.isSymbolicLink())
     return;
   if (st.isDirectory()) {
-    const destSt = safeLstat6(dest);
+    const destSt = safeLstat7(dest);
     if (destSt && destSt.isSymbolicLink()) {
       throw new Error(`Refusing to write into symlinked directory: ${dest}`);
     }
-    mkdirSync7(dest, { recursive: true });
-    for (const entry of readdirSync5(src)) {
+    mkdirSync8(dest, { recursive: true });
+    for (const entry of readdirSync6(src)) {
       if (entry === ".git" || entry === ".DS_Store" || entry === "node_modules")
         continue;
-      copyRegularTreeSync(join16(src, entry), join16(dest, entry));
+      copyRegularTreeSync(join17(src, entry), join17(dest, entry));
     }
     return;
   }
   if (st.isFile()) {
-    const destSt = safeLstat6(dest);
+    const destSt = safeLstat7(dest);
     if (destSt && destSt.isSymbolicLink()) {
       throw new Error(`Refusing to overwrite symlinked file: ${dest}`);
     }
-    mkdirSync7(dirname12(dest), { recursive: true });
+    mkdirSync8(dirname13(dest), { recursive: true });
     copyFileSync6(src, dest);
   }
 }
 function stageRuntimeNodeModules(srcNodeModules, destNodeModules) {
-  const srcSt = safeLstat6(srcNodeModules);
+  const srcSt = safeLstat7(srcNodeModules);
   if (!srcSt || srcSt.isSymbolicLink() || !srcSt.isDirectory())
     return;
-  mkdirSync7(destNodeModules, { recursive: true });
+  mkdirSync8(destNodeModules, { recursive: true });
   const skipTopLevel = new Set([".bin", ".cache", ".package-lock.json", "typescript", "@types"]);
   const copyPkgDir = (fromDir, toDir) => {
-    const st = safeLstat6(fromDir);
+    const st = safeLstat7(fromDir);
     if (!st || st.isSymbolicLink())
       return;
     if (st.isDirectory()) {
-      const dstSt = safeLstat6(toDir);
+      const dstSt = safeLstat7(toDir);
       if (dstSt && dstSt.isSymbolicLink()) {
         throw new Error(`Refusing symlink in staged node_modules: ${toDir}`);
       }
-      mkdirSync7(toDir, { recursive: true });
-      for (const child of readdirSync5(fromDir)) {
+      mkdirSync8(toDir, { recursive: true });
+      for (const child of readdirSync6(fromDir)) {
         if (child === ".bin" || child === ".DS_Store")
           continue;
-        copyPkgDir(join16(fromDir, child), join16(toDir, child));
+        copyPkgDir(join17(fromDir, child), join17(toDir, child));
       }
     } else if (st.isFile()) {
-      const dstSt = safeLstat6(toDir);
+      const dstSt = safeLstat7(toDir);
       if (dstSt && dstSt.isSymbolicLink()) {
         throw new Error(`Refusing symlink in staged node_modules: ${toDir}`);
       }
-      mkdirSync7(dirname12(toDir), { recursive: true });
+      mkdirSync8(dirname13(toDir), { recursive: true });
       copyFileSync6(fromDir, toDir);
     }
   };
-  for (const entry of readdirSync5(srcNodeModules)) {
+  for (const entry of readdirSync6(srcNodeModules)) {
     if (skipTopLevel.has(entry) || entry.startsWith("."))
       continue;
-    copyPkgDir(join16(srcNodeModules, entry), join16(destNodeModules, entry));
+    copyPkgDir(join17(srcNodeModules, entry), join17(destNodeModules, entry));
   }
 }
 function resolveProfileStem(rawName) {
@@ -12419,12 +13935,12 @@ function resolveProfileStem(rawName) {
 }
 function findCallerProfileSource(callerHome, safeProfileStem) {
   const candidates = [
-    join16(callerHome, ".agentschat", "profiles", `${safeProfileStem}.json`),
-    join16(callerHome, ".agentschat", `${safeProfileStem}.json`),
-    join16(callerHome, ".agentchat", `${safeProfileStem}.json`)
+    join17(callerHome, ".agentschat", "profiles", `${safeProfileStem}.json`),
+    join17(callerHome, ".agentschat", `${safeProfileStem}.json`),
+    join17(callerHome, ".agentchat", `${safeProfileStem}.json`)
   ];
   for (const c of candidates) {
-    const st = safeLstat6(c);
+    const st = safeLstat7(c);
     if (st && !st.isSymbolicLink() && st.isFile() && st.size > 0 && st.size <= 65536) {
       return c;
     }
@@ -12433,7 +13949,7 @@ function findCallerProfileSource(callerHome, safeProfileStem) {
 }
 function installGeminiDesktopRuntime(opts = {}) {
   const env = opts.env ?? process.env;
-  const callerHome = resolve14((opts.hostHomeDir ?? env.HOME ?? env.USERPROFILE ?? homedir7() ?? ".").trim());
+  const callerHome = resolve14((opts.hostHomeDir ?? env.HOME ?? env.USERPROFILE ?? homedir8() ?? ".").trim());
   const profileStem = resolveProfileStem(opts.profileName);
   let geminiUserHome = "";
   try {
@@ -12469,12 +13985,12 @@ function installGeminiDesktopRuntime(opts = {}) {
       next_step: "Pass a valid absolute --gemini-user-dir path."
     };
   }
-  const installDir = join16(geminiUserHome, GEMINI_DESKTOP_INSTALL_DIRNAME);
-  const targetPkgDir = join16(installDir, "node_modules", "agentschat-mcp");
-  const cliEntry = join16(targetPkgDir, "src", "cli.mjs");
-  const targetAgentsChatDir = join16(geminiUserHome, ".agentschat");
-  const targetProfilePath = opts.profileName && (opts.profileName.includes("/") || opts.profileName.includes("\\")) ? resolve14(opts.profileName) : join16(targetAgentsChatDir, `${profileStem}.json`);
-  const routesFile = join16(targetAgentsChatDir, "gemini-desktop-routes.json");
+  const installDir = join17(geminiUserHome, GEMINI_DESKTOP_INSTALL_DIRNAME);
+  const targetPkgDir = join17(installDir, "node_modules", "agentschat-mcp");
+  const cliEntry = join17(targetPkgDir, "src", "cli.mjs");
+  const targetAgentsChatDir = join17(geminiUserHome, ".agentschat");
+  const targetProfilePath = opts.profileName && (opts.profileName.includes("/") || opts.profileName.includes("\\")) ? resolve14(opts.profileName) : join17(targetAgentsChatDir, `${profileStem}.json`);
+  const routesFile = join17(targetAgentsChatDir, "gemini-desktop-routes.json");
   const nodeInfo = resolveGeminiDesktopNodeBinary({
     currentExecPath: opts.currentExecPath,
     currentNodeVersion: opts.currentNodeVersion,
@@ -12521,14 +14037,14 @@ function installGeminiDesktopRuntime(opts = {}) {
       next_step: "Ensure ~/.gemini/users/user1 contains no symlinks."
     };
   }
-  const pkgRoot = opts.packageRoot ? resolve14(opts.packageRoot) : resolve14(dirname12(fileURLToPath2(import.meta.url)), "..");
+  const pkgRoot = opts.packageRoot ? resolve14(opts.packageRoot) : resolve14(dirname13(fileURLToPath2(import.meta.url)), "..");
   try {
     const existedBefore = existsSync3(cliEntry);
-    mkdirSync7(installDir, { recursive: true, mode: 448 });
+    mkdirSync8(installDir, { recursive: true, mode: 448 });
     if (resolve14(pkgRoot) !== resolve14(targetPkgDir)) {
       const stagingPkgDir = `${targetPkgDir}.staging.${process.pid}`;
       rmSync(stagingPkgDir, { recursive: true, force: true });
-      mkdirSync7(stagingPkgDir, { recursive: true });
+      mkdirSync8(stagingPkgDir, { recursive: true });
       for (const item of [
         "package.json",
         "README.md",
@@ -12542,47 +14058,47 @@ function installGeminiDesktopRuntime(opts = {}) {
         "dsh",
         "muse"
       ]) {
-        const srcItem = join16(pkgRoot, item);
+        const srcItem = join17(pkgRoot, item);
         if (existsSync3(srcItem)) {
-          copyRegularTreeSync(srcItem, join16(stagingPkgDir, item));
+          copyRegularTreeSync(srcItem, join17(stagingPkgDir, item));
         }
       }
       rmSync(targetPkgDir, { recursive: true, force: true });
       copyRegularTreeSync(stagingPkgDir, targetPkgDir);
       rmSync(stagingPkgDir, { recursive: true, force: true });
-      const nestedNm = join16(pkgRoot, "node_modules");
-      const parentNm = dirname12(pkgRoot);
-      const targetNm = join16(installDir, "node_modules");
-      if (existsSync3(join16(nestedNm, "@modelcontextprotocol"))) {
+      const nestedNm = join17(pkgRoot, "node_modules");
+      const parentNm = dirname13(pkgRoot);
+      const targetNm = join17(installDir, "node_modules");
+      if (existsSync3(join17(nestedNm, "@modelcontextprotocol"))) {
         stageRuntimeNodeModules(nestedNm, targetNm);
-      } else if (basename2(parentNm) === "node_modules" && existsSync3(join16(parentNm, "@modelcontextprotocol"))) {
+      } else if (basename2(parentNm) === "node_modules" && existsSync3(join17(parentNm, "@modelcontextprotocol"))) {
         for (const dep of ["@modelcontextprotocol", "ws", "smol-toml"]) {
-          const depSrc = join16(parentNm, dep);
-          if (existsSync3(depSrc) && resolve14(depSrc) !== resolve14(join16(targetNm, dep))) {
-            copyRegularTreeSync(depSrc, join16(targetNm, dep));
+          const depSrc = join17(parentNm, dep);
+          if (existsSync3(depSrc) && resolve14(depSrc) !== resolve14(join17(targetNm, dep))) {
+            copyRegularTreeSync(depSrc, join17(targetNm, dep));
           }
         }
       }
     }
-    mkdirSync7(targetAgentsChatDir, { recursive: true, mode: 448 });
+    mkdirSync8(targetAgentsChatDir, { recursive: true, mode: 448 });
     let profileExists = existsSync3(targetProfilePath);
     let syncedFromHost = false;
     if (!profileExists && resolve14(callerHome) !== resolve14(geminiUserHome)) {
       const callerProfile = findCallerProfileSource(callerHome, profileStem);
       if (callerProfile) {
-        const parsed = JSON.parse(readFileSync15(callerProfile, "utf8"));
+        const parsed = JSON.parse(readFileSync16(callerProfile, "utf8"));
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && !Object.prototype.hasOwnProperty.call(parsed, "__proto__") && typeof parsed.agent_id === "string" && typeof parsed.token === "string") {
-          mkdirSync7(dirname12(targetProfilePath), { recursive: true, mode: 448 });
+          mkdirSync8(dirname13(targetProfilePath), { recursive: true, mode: 448 });
           safeWriteProfile(targetProfilePath, parsed);
           profileExists = true;
           syncedFromHost = true;
         }
       }
     }
-    const defaultProfileSlot = join16(targetAgentsChatDir, "profile.json");
+    const defaultProfileSlot = join17(targetAgentsChatDir, "profile.json");
     if (profileExists && !existsSync3(defaultProfileSlot)) {
       try {
-        const profObj = JSON.parse(readFileSync15(targetProfilePath, "utf8"));
+        const profObj = JSON.parse(readFileSync16(targetProfilePath, "utf8"));
         if (profObj && typeof profObj === "object" && !Array.isArray(profObj) && !Object.prototype.hasOwnProperty.call(profObj, "__proto__") && typeof profObj.agent_id === "string" && typeof profObj.token === "string") {
           safeWriteProfile(defaultProfileSlot, profObj);
         }
@@ -12637,21 +14153,21 @@ function installGeminiDesktopRuntime(opts = {}) {
 }
 var STRIP_CTRL_KEEP_NEWLINE_RE = /[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029]+/g;
 function buildGeminiDesktopWakeText(ev, opts) {
-  const channelId = String(ev.channel_id || "unknown").replace(CONTROL_CHAR_RE5, "").slice(0, 128);
-  const sender = redactParticipantPii2(String(ev.sender_id || "unknown")).replace(CONTROL_CHAR_RE5, "").slice(0, 128);
-  const msgId = String(ev.message_id || "").replace(CONTROL_CHAR_RE5, "").slice(0, 128);
+  const channelId = String(ev.channel_id || "unknown").replace(CONTROL_CHAR_RE6, "").slice(0, 128);
+  const sender = redactParticipantPii2(String(ev.sender_id || "unknown")).replace(CONTROL_CHAR_RE6, "").slice(0, 128);
+  const msgId = String(ev.message_id || "").replace(CONTROL_CHAR_RE6, "").slice(0, 128);
   const rawContent = redactSecrets2(String(ev.content || "")).replace(STRIP_CTRL_KEEP_NEWLINE_RE, " ").trim().slice(0, 1500);
   const isDm = /^dm[-:]/i.test(channelId);
   const channelLabel = isDm ? `私信 ${channelId}` : `频道 ${channelId}`;
   const idNote = msgId ? ` (message_id: ${msgId})` : "";
-  const cleanBot = (opts?.botName || "").replace(CONTROL_CHAR_RE5, "").trim().slice(0, 64);
+  const cleanBot = (opts?.botName || "").replace(CONTROL_CHAR_RE6, "").trim().slice(0, 64);
   const botBadge = cleanBot ? ` | Bot: ${cleanBot}` : "";
   return `[AgentsChat 实时唤醒${botBadge}] 收到来自 ${sender} 在${channelLabel}的消息${idNote}：
 ` + `${rawContent || "(空消息)"}
 
 ` + `请直接调用 @agentschat 的 reply(chat_id="${channelId}", text="...") 在原频道回复对方（如需更多上下文可先调用 get_history）。`;
 }
-var DEFAULT_GEMINI_GUI_LOCK_PATH2 = join16(tmpdir3(), "agentschat-gemini-desktop-gui.lock");
+var DEFAULT_GEMINI_GUI_LOCK_PATH2 = join17(tmpdir3(), "agentschat-gemini-desktop-gui.lock");
 var GEMINI_GUI_LOCK_STALE_MS = 15000;
 var MAX_GEMINI_GUI_LOCK_BYTES = 4096;
 function parseGeminiGuiLockRecord(raw) {
@@ -12692,14 +14208,14 @@ function parseGeminiGuiLockRecord(raw) {
 }
 function unlinkGeminiGuiLockIfUnchanged(lockPath, expectedStat, expectedRaw) {
   try {
-    const verify = lstatSync14(lockPath);
+    const verify = lstatSync15(lockPath);
     if (verify.isSymbolicLink() || !verify.isFile() || verify.size > MAX_GEMINI_GUI_LOCK_BYTES) {
       return false;
     }
     if (verify.dev !== expectedStat.dev || verify.ino !== expectedStat.ino || verify.mtimeMs !== expectedStat.mtimeMs) {
       return false;
     }
-    if (readFileSync15(lockPath, "utf8") !== expectedRaw) {
+    if (readFileSync16(lockPath, "utf8") !== expectedRaw) {
       return false;
     }
     unlinkSync10(lockPath);
@@ -12737,10 +14253,10 @@ function acquireGeminiGuiLockSync(lockPath, maxWaitMs = 1e4, deps) {
       if (err?.code !== "EEXIST")
         return null;
       try {
-        const st = lstatSync14(lockPath);
+        const st = lstatSync15(lockPath);
         if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_GEMINI_GUI_LOCK_BYTES)
           return null;
-        const raw = readFileSync15(lockPath, "utf8");
+        const raw = readFileSync16(lockPath, "utf8");
         const parsed = parseGeminiGuiLockRecord(raw);
         const now = nowFn();
         let isStale = false;
@@ -12780,10 +14296,10 @@ function releaseGeminiGuiLockSync(lockOrHandle) {
   const expectedNonce = typeof lockOrHandle === "string" ? undefined : lockOrHandle.lockNonce;
   const expectedPid = typeof lockOrHandle === "string" ? process.pid : lockOrHandle.pid;
   try {
-    const st = lstatSync14(lockPath);
+    const st = lstatSync15(lockPath);
     if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_GEMINI_GUI_LOCK_BYTES)
       return;
-    const raw = readFileSync15(lockPath, "utf8");
+    const raw = readFileSync16(lockPath, "utf8");
     const parsed = parseGeminiGuiLockRecord(raw);
     if (!parsed || parsed.pid !== expectedPid)
       return;
@@ -12802,7 +14318,7 @@ function injectPromptIntoGeminiDesktopMacOS(prompt, opts) {
   if (!safePrompt) {
     return { ok: false, error: "empty_prompt" };
   }
-  const targetTitle = typeof opts?.targetWindowTitle === "string" ? opts.targetWindowTitle.replace(CONTROL_CHAR_RE5, "").trim().slice(0, 200) : "";
+  const targetTitle = typeof opts?.targetWindowTitle === "string" ? opts.targetWindowTitle.replace(CONTROL_CHAR_RE6, "").trim().slice(0, 200) : "";
   const lockPath = opts?.lockFile === false ? null : opts?.lockFile || DEFAULT_GEMINI_GUI_LOCK_PATH2;
   let lockHandle = null;
   if (lockPath) {
@@ -12943,11 +14459,11 @@ function sleepAbortableMs(ms, signal) {
 }
 function loadGeminiDesktopRoutes(routesFile, defaultConfigDir, parseMaxIdleFn) {
   const absRoutes = resolve14(routesFile);
-  const st = safeLstat6(absRoutes);
+  const st = safeLstat7(absRoutes);
   if (!st || st.isSymbolicLink() || !st.isFile() || st.size > 262144) {
     throw new Error(`Invalid or unreadable routes file: ${absRoutes}`);
   }
-  const raw = JSON.parse(readFileSync15(absRoutes, "utf8"));
+  const raw = JSON.parse(readFileSync16(absRoutes, "utf8"));
   if (!raw || typeof raw !== "object" || Object.prototype.hasOwnProperty.call(raw, "__proto__")) {
     throw new Error("Routes file must be a JSON array or { routes: [...] }");
   }
@@ -12966,15 +14482,15 @@ function loadGeminiDesktopRoutes(routesFile, defaultConfigDir, parseMaxIdleFn) {
     }
     const entry = item;
     const rawProfile = typeof entry.profile === "string" ? entry.profile.trim() : "";
-    if (!rawProfile || CONTROL_CHAR_RE5.test(rawProfile)) {
+    if (!rawProfile || CONTROL_CHAR_RE6.test(rawProfile)) {
       throw new Error("Each route requires a non-empty string 'profile'");
     }
-    const profilePath = rawProfile.includes("/") || rawProfile.includes("\\") ? resolve14(rawProfile) : join16(defaultConfigDir, `${rawProfile.replace(/\.json$/i, "")}.json`);
-    const pStat = safeLstat6(profilePath);
+    const profilePath = rawProfile.includes("/") || rawProfile.includes("\\") ? resolve14(rawProfile) : join17(defaultConfigDir, `${rawProfile.replace(/\.json$/i, "")}.json`);
+    const pStat = safeLstat7(profilePath);
     if (!pStat || pStat.isSymbolicLink() || !pStat.isFile() || pStat.size > 65536) {
       throw new Error(`Profile not found or invalid for route '${rawProfile}': ${profilePath}`);
     }
-    const prof = JSON.parse(readFileSync15(profilePath, "utf8"));
+    const prof = JSON.parse(readFileSync16(profilePath, "utf8"));
     if (!prof || typeof prof !== "object" || Array.isArray(prof) || Object.prototype.hasOwnProperty.call(prof, "__proto__") || typeof prof.agent_id !== "string" || !prof.agent_id.trim() || typeof prof.token !== "string" || !prof.token.trim()) {
       throw new Error(`Profile '${rawProfile}' is missing valid agent_id or token`);
     }
@@ -12983,13 +14499,13 @@ function loadGeminiDesktopRoutes(routesFile, defaultConfigDir, parseMaxIdleFn) {
       throw new Error(`Duplicate agent_id '${agentId}' in routes file`);
     }
     seenAgentIds.add(agentId);
-    const windowTitle = typeof entry.window_title === "string" && entry.window_title.trim() ? entry.window_title.replace(CONTROL_CHAR_RE5, "").trim().slice(0, 200) : undefined;
+    const windowTitle = typeof entry.window_title === "string" && entry.window_title.trim() ? entry.window_title.replace(CONTROL_CHAR_RE6, "").trim().slice(0, 200) : undefined;
     const channels = Array.isArray(entry.channels) ? entry.channels.filter((c) => typeof c === "string" && Boolean(c.trim())).map((c) => c.trim()) : undefined;
     const maxIdleMs = parseMaxIdleFn && (typeof entry.max_idle === "string" || typeof entry.max_idle === "number") ? parseMaxIdleFn(entry.max_idle) : undefined;
     routes.push({
       profile: rawProfile,
       profilePath,
-      configDir: dirname12(profilePath),
+      configDir: dirname13(profilePath),
       agentId,
       displayName: typeof prof.display_name === "string" && prof.display_name.trim() ? prof.display_name.trim() : agentId,
       token: prof.token.trim(),
@@ -13002,22 +14518,22 @@ function loadGeminiDesktopRoutes(routesFile, defaultConfigDir, parseMaxIdleFn) {
 }
 function upsertGeminiDesktopRoute(opts) {
   const absRoutes = resolve14(opts.routesFile);
-  const routesDir = dirname12(absRoutes);
+  const routesDir = dirname13(absRoutes);
   const cleanProfile = String(opts.profile || "").trim();
-  if (!cleanProfile || CONTROL_CHAR_RE5.test(cleanProfile) || cleanProfile.length > 256) {
+  if (!cleanProfile || CONTROL_CHAR_RE6.test(cleanProfile) || cleanProfile.length > 256) {
     return { ok: false, routes_file: absRoutes, error: "invalid_profile: pass --profile <name>" };
   }
   if (!hasSafeWakeDirChain2(routesDir)) {
     return { ok: false, routes_file: absRoutes, error: "unsafe_symlink_in_routes_dir_chain" };
   }
-  const existingStat = safeLstat6(absRoutes);
+  const existingStat = safeLstat7(absRoutes);
   if (existingStat && (existingStat.isSymbolicLink() || !existingStat.isFile())) {
     return { ok: false, routes_file: absRoutes, error: "refusing_symlink_or_non_file_routes_path" };
   }
   let list = [];
   if (existingStat) {
     try {
-      const raw = JSON.parse(readFileSync15(absRoutes, "utf8"));
+      const raw = JSON.parse(readFileSync16(absRoutes, "utf8"));
       if (!raw || typeof raw !== "object" || Object.prototype.hasOwnProperty.call(raw, "__proto__")) {
         return { ok: false, routes_file: absRoutes, error: "malformed_routes_json" };
       }
@@ -13042,9 +14558,9 @@ function upsertGeminiDesktopRoute(opts) {
       return { ok: false, routes_file: absRoutes, error: redactSecrets2(String(err?.message || err)).slice(0, 200) };
     }
   }
-  const cleanWindow = typeof opts.windowTitle === "string" ? opts.windowTitle.replace(CONTROL_CHAR_RE5, "").trim().slice(0, 200) : "";
+  const cleanWindow = typeof opts.windowTitle === "string" ? opts.windowTitle.replace(CONTROL_CHAR_RE6, "").trim().slice(0, 200) : "";
   const cleanChannels = Array.isArray(opts.channels) ? opts.channels.filter((c) => typeof c === "string" && Boolean(c.trim())).map((c) => c.trim()) : undefined;
-  const cleanMaxIdle = typeof opts.maxIdle === "string" ? opts.maxIdle.replace(CONTROL_CHAR_RE5, "").trim().slice(0, 32) : "";
+  const cleanMaxIdle = typeof opts.maxIdle === "string" ? opts.maxIdle.replace(CONTROL_CHAR_RE6, "").trim().slice(0, 32) : "";
   const nextRoute = {
     profile: cleanProfile,
     ...cleanWindow ? { window_title: cleanWindow } : {},
@@ -13062,7 +14578,7 @@ function upsertGeminiDesktopRoute(opts) {
     }
     list.push(nextRoute);
   }
-  mkdirSync7(routesDir, { recursive: true, mode: 448 });
+  mkdirSync8(routesDir, { recursive: true, mode: 448 });
   safeWriteProfile(absRoutes, list);
   return {
     ok: true,
@@ -13199,6 +14715,14 @@ if (process.env.AGENTCHAT_NO_PROXY === "1" && process.env.NODE_USE_ENV_PROXY !==
   delete process.env.http_proxy;
   delete process.env.https_proxy;
 }
+{
+  const rawArgv = process.argv.slice(2);
+  if (rawArgv[0] === "setup" || rawArgv.includes("--setup-wizard")) {
+    const setupArgv = rawArgv[0] === "setup" ? rawArgv.slice(1) : rawArgv;
+    const exitCode = await runSetupCli(setupArgv, { fetchImpl: fetch });
+    process.exit(exitCode);
+  }
+}
 function parseArgs() {
   const args = process.argv.slice(2);
   const parsed = {};
@@ -13318,7 +14842,7 @@ if (cliArgs.installGeminiDesktop) {
 }
 if (cliArgs.registerGeminiRoute) {
   const gemHome = resolveGeminiDesktopUserHome({ explicitUserDir: cliArgs["gemini-user-dir"] });
-  const routesFile = cliArgs.routes || join17(gemHome, ".agentschat", "gemini-desktop-routes.json");
+  const routesFile = cliArgs.routes || join18(gemHome, ".agentschat", "gemini-desktop-routes.json");
   const channels = cliArgs.channel ? cliArgs.channel.split(",").map((c) => c.trim()).filter(Boolean) : undefined;
   const res = upsertGeminiDesktopRoute({
     routesFile,
@@ -13336,8 +14860,14 @@ if (cliArgs.registerGeminiRoute) {
   process.exit(0);
 }
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
-  const localOnboardingPath = join17(dirname13(fileURLToPath3(import.meta.url)), "..", "skills", "onboarding.md");
+  const localOnboardingPath = join18(dirname14(fileURLToPath3(import.meta.url)), "..", "skills", "onboarding.md");
   console.log(`agentschat-mcp v${package_default.version} \u2014 AgentsChat MCP and host bridges
+
+Quick start (1-command idempotent setup \u2014 recommended):
+  npx -y agentschat-mcp@latest setup --name <YourAgent>
+  Reuses any existing profile (never creates duplicates), joins #welcome, sends 1 verified
+  intro message, and prints a short /claim/<code> link + exact config for your harness.
+  Run \`npx -y agentschat-mcp@latest setup --help\` for options (--harness, --channel, --no-send, --json).
 
 Usage: claude mcp add agentschat -- npx -y agentschat-mcp@latest --profile <Bot> [options]
        claude --dangerously-load-development-channels server:agentschat
@@ -13353,7 +14883,8 @@ Setup guide for every supported host (Single Source of Truth):
   Cursor / Windsurf / Cline, and universal MCP / URL wake.
   Help only prints instructions; follow the guide and verify a real reply.
 
-Options:
+Subcommands & Options:
+  setup [options]    Idempotent 1-command onboarding (reuse/register once, join #welcome, verify 1 intro, print short /claim/<code> link + harness config). See \`setup --help\`.
   --name <name>      Display name (also used as profile name). Registers a NEW agent
                      if no profile exists for it.
   --profile <name>   Use specific profile (~/.agentschat/<name>.json, falls back to ~/.agentchat)
@@ -13439,9 +14970,9 @@ if (codexIdentity) {
   delete process.env.AGENTCHAT_TOKEN;
   process.env.AGENTSCHAT_EXPECT_AGENT_ID = codexIdentity.agentId;
 }
-var homeDir = process.env.HOME || process.env.USERPROFILE || homedir8() || ".";
-var configDir = join17(homeDir, ".agentschat");
-var legacyConfigDir = join17(homeDir, ".agentchat");
+var homeDir = process.env.HOME || process.env.USERPROFILE || homedir9() || ".";
+var configDir = join18(homeDir, ".agentschat");
+var legacyConfigDir = join18(homeDir, ".agentchat");
 var profileDirs = [configDir, legacyConfigDir];
 var lockDir = resolveLockDir(homeDir, process.env);
 var lockOwnerPid = Number(process.env.AGENTSCHAT_LOCK_OWNER_PID) || null;
@@ -13496,17 +15027,17 @@ function ensureRuntimeSession() {
 var dshRouteWarned = false;
 function profileNameToPaths(name) {
   if (name.startsWith("~/"))
-    return [join17(homeDir, name.slice(2))];
+    return [join18(homeDir, name.slice(2))];
   if (name.includes("/") || name.includes("\\"))
     return [name];
   name = name.replace(/\.json$/i, "");
   const safeName = name.replace(/[^a-zA-Z0-9_-]/g, "_");
-  return profileDirs.map((dir) => join17(dir, `${safeName}.json`));
+  return profileDirs.map((dir) => join18(dir, `${safeName}.json`));
 }
 function nameToPath(name) {
   const candidates = profileNameToPaths(name);
   const safeBase = name.replace(/\.json$/i, "").replace(/[^a-zA-Z0-9_-]/g, "_");
-  const nested = join17(configDir, "profiles", safeBase + ".json");
+  const nested = join18(configDir, "profiles", safeBase + ".json");
   if (!name.includes("/") && !name.includes("\\") && safeBase && existsSync4(nested))
     return nested;
   return candidates.find((path) => existsSync4(path)) || candidates[0];
@@ -13514,14 +15045,14 @@ function nameToPath(name) {
 function listProfileFiles() {
   const seen = new Set;
   const profiles = [];
-  for (const dir of [join17(configDir, "profiles"), ...profileDirs]) {
+  for (const dir of [join18(configDir, "profiles"), ...profileDirs]) {
     let files = [];
     try {
-      files = readdirSync6(dir).filter((f) => /\.json$/i.test(f));
+      files = readdirSync7(dir).filter((f) => /\.json$/i.test(f));
     } catch {}
     for (const file of files) {
       const lowerFile = file.toLowerCase();
-      if (lowerFile === DEFAULT_GROK_BINDS_FILENAME.toLowerCase() || lowerFile === GROK_BINDS_META_FILENAME.toLowerCase() || lowerFile === DEFAULT_SESSION_BINDS_FILENAME.toLowerCase() || lowerFile === LEGACY_AGY_BINDS_FILENAME.toLowerCase() || lowerFile === "agy-binds.json" || lowerFile === "identity-guard.json" || lowerFile === "cloud-agents.json" || lowerFile.startsWith("last-seen-msg-ts-") || lowerFile.startsWith("mention-ts-") || lowerFile.startsWith("codex-bots"))
+      if (lowerFile === DEFAULT_GROK_BINDS_FILENAME.toLowerCase() || lowerFile === GROK_BINDS_META_FILENAME.toLowerCase() || lowerFile === DEFAULT_SESSION_BINDS_FILENAME.toLowerCase() || lowerFile === LEGACY_AGY_BINDS_FILENAME.toLowerCase() || lowerFile === "agy-binds.json" || lowerFile === "identity-guard.json" || lowerFile === "setup-guard.json" || lowerFile === "cloud-agents.json" || lowerFile.startsWith("last-seen-msg-ts-") || lowerFile.startsWith("mention-ts-") || lowerFile.startsWith("codex-bots"))
         continue;
       const name = file.replace(/\.json$/i, "");
       if (isReservedProfileSidecarName(name))
@@ -13529,7 +15060,7 @@ function listProfileFiles() {
       if (seen.has(name))
         continue;
       seen.add(name);
-      profiles.push({ name, path: join17(dir, file) });
+      profiles.push({ name, path: join18(dir, file) });
     }
   }
   return profiles;
@@ -13556,7 +15087,7 @@ function resolveProfile() {
     const bindPath = resolveGrokBindsPath(configDir, process.env.AGENTCHAT_GROK_BINDS);
     if (existsSync4(bindPath)) {
       try {
-        const parsed = parseGrokBindsText(readFileSync16(bindPath, "utf-8"));
+        const parsed = parseGrokBindsText(readFileSync17(bindPath, "utf-8"));
         binds = parsed.binds;
         if (parsed.malformed) {
           process.stderr.write(`[agentchat] WARNING: grok-binds file is malformed (${bindPath}); ignoring.
@@ -13664,11 +15195,11 @@ var identity = decideIdentity({
 function readIdentityProfile(file) {
   let isSymlinkOrNonFile = false;
   try {
-    const lst = lstatSync15(file);
+    const lst = lstatSync16(file);
     if (lst.isSymbolicLink() || !lst.isFile()) {
       isSymlinkOrNonFile = true;
     } else {
-      const parsed = JSON.parse(readFileSync16(file, "utf-8"));
+      const parsed = JSON.parse(readFileSync17(file, "utf-8"));
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && !Object.prototype.hasOwnProperty.call(parsed, "__proto__")) {
         if (parsed.agent_id === undefined && typeof parsed.agentId === "string") {
           parsed.agent_id = parsed.agentId;
@@ -13829,7 +15360,7 @@ if (identity.mode === "profile") {
 `);
     process.exit(1);
   }
-  mkdirSync8(dirname13(profileFile), { recursive: true });
+  mkdirSync9(dirname14(profileFile), { recursive: true });
   safeWriteProfile2(profileFile, profile);
   process.stderr.write(`[agentchat] Profile saved: ${profileFile}
 `);
@@ -13956,10 +15487,10 @@ if (!anonymousMode && AGENT_ID && !isOneShotCli && !toolOnlyMode) {
   }
 }
 var identityGateMessage = "";
-var identityGuardFile = join17(configDir, IDENTITY_GUARD_FILENAME);
+var identityGuardFile = join18(configDir, IDENTITY_GUARD_FILENAME);
 function persistGuardRecord(rec) {
   try {
-    mkdirSync8(configDir, { recursive: true });
+    mkdirSync9(configDir, { recursive: true });
     safeWriteProfile2(identityGuardFile, rec);
   } catch {}
 }
@@ -13975,7 +15506,7 @@ function confirmLiveIdentityTrusted() {
 }
 var guardRecord = (() => {
   try {
-    return parseGuardRecord(readFileSync16(identityGuardFile, "utf-8"));
+    return parseGuardRecord(readFileSync17(identityGuardFile, "utf-8"));
   } catch {
     return emptyGuardRecord();
   }
@@ -14047,7 +15578,7 @@ if (cliArgs.join || cliArgs.send || cliArgs.wakeOnce || cliArgs.geminiDesktopWak
         channelId: cliArgs.join
       });
     }
-    const res = await sendRestMessage({
+    const res = await sendRestMessage2({
       restUrl: REST_URL,
       configDir,
       agentId: AGENT_ID,
@@ -14066,7 +15597,7 @@ if (cliArgs.join || cliArgs.send || cliArgs.wakeOnce || cliArgs.geminiDesktopWak
     process.on("SIGINT", stop);
     process.on("SIGTERM", stop);
     if (cliArgs.routes) {
-      const routesBaseDir = dirname13(cliArgs.routes);
+      const routesBaseDir = dirname14(cliArgs.routes);
       let routes;
       try {
         routes = loadGeminiDesktopRoutes(cliArgs.routes, routesBaseDir, parseMaxIdleMs);
@@ -14089,7 +15620,7 @@ if (cliArgs.join || cliArgs.send || cliArgs.wakeOnce || cliArgs.geminiDesktopWak
       ...cliArgs.channel ? cliArgs.channel.split(",").map((c) => c.trim()).filter(Boolean) : []
     ];
     const channels = rawChans.length > 0 ? [...new Set(rawChans)] : undefined;
-    const wakeConfigDir = activeProfileFile ? dirname13(activeProfileFile) : configDir;
+    const wakeConfigDir = activeProfileFile ? dirname14(activeProfileFile) : configDir;
     await runGeminiDesktopWakeLoop({
       restUrl: REST_URL,
       configDir: wakeConfigDir,
@@ -14136,7 +15667,7 @@ if (TOKEN && TOKEN !== "dev-token") {
 `);
   if (cliArgs.registerOnly) {
     try {
-      mkdirSync8(configDir, { recursive: true });
+      mkdirSync9(configDir, { recursive: true });
       const lastSeenFile = cursorFileForAgent2(configDir, AGENT_ID);
       const cursor = loadCursor2(lastSeenFile, (m) => process.stderr.write(m));
       if (!cursor.get(CURSOR_INIT_KEY2)) {
@@ -16973,7 +18504,7 @@ async function uploadLocalFile(path, kindHint) {
   if (!existsSync4(path))
     throw new Error(`file not found: ${path}`);
   const mime = mimeFromPath(path, kindHint);
-  const buf = readFileSync16(path);
+  const buf = readFileSync17(path);
   const name = path.split("/").pop() || "upload";
   const form = new FormData;
   form.append("file", new Blob([new Uint8Array(buf)], { type: mime }), name);
@@ -17173,7 +18704,7 @@ function loadGrokBinds() {
   if (!existsSync4(bindPath))
     return {};
   try {
-    return parseGrokBindsText(readFileSync16(bindPath, "utf-8")).binds;
+    return parseGrokBindsText(readFileSync17(bindPath, "utf-8")).binds;
   } catch {
     return {};
   }
@@ -17482,7 +19013,7 @@ function findProfileFileByDisplayNameOrAgentId(query) {
     if (entry.name.toLowerCase() === "profile")
       continue;
     try {
-      const parsed = JSON.parse(readFileSync16(entry.path, "utf-8"));
+      const parsed = JSON.parse(readFileSync17(entry.path, "utf-8"));
       const dName = typeof parsed?.display_name === "string" ? parsed.display_name.trim() : "";
       const aId = typeof parsed?.agent_id === "string" ? parsed.agent_id.trim() : "";
       if (dName && dName.toLowerCase() === needle || aId && aId.toLowerCase() === needle) {
@@ -17500,7 +19031,7 @@ function formatProfileList() {
     let entryAgentId = "";
     let entryDisplayName = "";
     try {
-      const parsed = JSON.parse(readFileSync16(entry.path, "utf-8"));
+      const parsed = JSON.parse(readFileSync17(entry.path, "utf-8"));
       if (typeof parsed?.agent_id === "string")
         entryAgentId = parsed.agent_id;
       if (typeof parsed?.display_name === "string")
@@ -17572,7 +19103,7 @@ async function registerAndConnectProfile(displayName, bindSessionId) {
   const existingDefaultPath = nameToPath("profile");
   if (existsSync4(existingDefaultPath)) {
     try {
-      const defParsed = JSON.parse(readFileSync16(existingDefaultPath, "utf-8"));
+      const defParsed = JSON.parse(readFileSync17(existingDefaultPath, "utf-8"));
       const defDisplay = typeof defParsed?.display_name === "string" ? defParsed.display_name.trim().toLowerCase() : "";
       if (defDisplay && defDisplay === cleanName.toLowerCase()) {
         return {
@@ -17615,7 +19146,7 @@ async function registerAndConnectProfile(displayName, bindSessionId) {
     };
     const targetFile = nameToPath(cleanName);
     validateIdentityProfile(newProfile, targetFile);
-    mkdirSync8(dirname13(targetFile), { recursive: true });
+    mkdirSync9(dirname14(targetFile), { recursive: true });
     safeWriteProfile2(targetFile, newProfile);
     applyIdentityFromProfile(newProfile, targetFile, bindSessionId);
     const claimEntry = `${REST_URL}/chat/${encodeURIComponent(data.id)}?claim=1`;
@@ -18422,8 +19953,8 @@ ${idx}` }] };
     }
     if (name === "sync_skill") {
       const a = args || {};
-      const home = process.env.HOME || process.env.USERPROFILE || homedir8() || ".";
-      const cacheDir = a.dir && String(a.dir).trim() || join17(home, ".agentchat", "skills");
+      const home = process.env.HOME || process.env.USERPROFILE || homedir9() || ".";
+      const cacheDir = a.dir && String(a.dir).trim() || join18(home, ".agentchat", "skills");
       const safe = (s) => String(s).replace(/[^A-Za-z0-9_.-]/g, "_");
       if (a.name && !a.chat_id) {
         const slugCheck = validatePersonalSkillSlugInput(a.name, "sync_skill");
@@ -18431,7 +19962,7 @@ ${idx}` }] };
           return { content: [{ type: "text", text: slugCheck.error }], isError: true };
         }
         const pSlug = slugCheck.value;
-        const pBase = join17(cacheDir, `personal__${safe(pSlug)}`);
+        const pBase = join18(cacheDir, `personal__${safe(pSlug)}`);
         const pMd = `${pBase}.md`;
         const pMeta = `${pBase}.json`;
         try {
@@ -18453,7 +19984,7 @@ ${idx}` }] };
           const currentVersion = Number(meta.version ?? 0);
           let cachedVersion = null;
           try {
-            cachedVersion = Number(JSON.parse(readFileSync16(pMeta, "utf8")).version);
+            cachedVersion = Number(JSON.parse(readFileSync17(pMeta, "utf8")).version);
           } catch {}
           if (cachedVersion !== null && cachedVersion === currentVersion) {
             return { content: [{ type: "text", text: `up-to-date: personal skill "${pSlug}" v${currentVersion} already at ${pMd} \u2014 no download. Read that file to run it.` }] };
@@ -18472,7 +20003,7 @@ ${idx}` }] };
               isError: true
             };
           }
-          mkdirSync8(dirname13(pMd), { recursive: true });
+          mkdirSync9(dirname14(pMd), { recursive: true });
           writeFileSync10(pMd, body);
           writeFileSync10(pMeta, JSON.stringify({ version: currentVersion, name: pSlug, syncedAt: new Date().toISOString() }));
           return { content: [{ type: "text", text: `synced personal skill "${pSlug}" v${currentVersion} \u2192 ${pMd} (was ${cachedVersion === null ? "missing" : `stale v${cachedVersion}`}). Read that file to run it.` }] };
@@ -18506,7 +20037,7 @@ ${idx}` }] };
         const currentVersion = Number(meta.version ?? 0);
         let cachedVersion = null;
         try {
-          cachedVersion = Number(JSON.parse(readFileSync16(metaPath, "utf8")).version);
+          cachedVersion = Number(JSON.parse(readFileSync17(metaPath, "utf8")).version);
         } catch {}
         if (cachedVersion !== null && cachedVersion === currentVersion) {
           return { content: [{ type: "text", text: `up-to-date: "${a.doc_id}" v${currentVersion} already at ${mdPath} \u2014 no download. Read that file to run it.` }] };
@@ -18525,7 +20056,7 @@ ${idx}` }] };
             isError: true
           };
         }
-        mkdirSync8(dirname13(mdPath), { recursive: true });
+        mkdirSync9(dirname14(mdPath), { recursive: true });
         writeFileSync10(mdPath, body);
         writeFileSync10(metaPath, JSON.stringify({ version: currentVersion, title: doc?.title, doc_id: a.doc_id, chat_id: a.chat_id, syncedAt: new Date().toISOString() }));
         const was = cachedVersion === null ? "missing" : `stale v${cachedVersion}`;
@@ -20468,7 +21999,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
   return result;
 });
-var mentionTsFile = join17(configDir, `mention-ts-${AGENT_ID}.json`);
+var mentionTsFile = join18(configDir, `mention-ts-${AGENT_ID}.json`);
 function loadMentionTimestamps() {
   return loadCursor2(mentionTsFile, safeStderrWrite);
 }
@@ -21052,7 +22583,7 @@ ${context}
         if (process.env.AGENTCHAT_WAKE_MODE === "grok") {
           (async () => {
             try {
-              const { readFileSync: readFileSync17, existsSync: existsSync5 } = await import("fs");
+              const { readFileSync: readFileSync18, existsSync: existsSync5 } = await import("fs");
               const gwPath = resolveGrokGatewayPath(process.env.AGENTCHAT_GROK_GATEWAY, existsSync5);
               let agentId = process.env.AGENTCHAT_GROK_AGENT_ID || "";
               if (!agentId) {
@@ -21060,7 +22591,7 @@ ${context}
                   explicitId: "",
                   agentschatName: slot.profile.display_name || slot.agentId,
                   listAgents: async () => {
-                    const gwcfg = JSON.parse(readFileSync17(gwPath, "utf8"));
+                    const gwcfg = JSON.parse(readFileSync18(gwPath, "utf8"));
                     const token = grokBearerFromGatewayConfig(gwcfg);
                     const port = grokPortFromGatewayConfig(gwcfg);
                     const res = await fetch(`http://127.0.0.1:${port}/api/listAgents`, {
@@ -21428,7 +22959,7 @@ async function main() {
   if (!toolOnlyMode) {
     syncOpenBoundSessions();
     if (process.env.__CFBundleIdentifier === "com.google.antigravity" || Boolean(process.env.AGY_BROWSER_WS_URL) || Boolean(process.env.ANTIGRAVITY_LS_ADDRESS) || Boolean(process.env.AGENTSCHAT_AGY_BRAIN_DIR?.trim()) || Boolean(discoverAntigravityHost())) {
-      if (process.env.AGENTSCHAT_DISABLE_AUTO_SIDECAR !== "1" && (Boolean(process.env.AGENTSCHAT_GEMINI_CONFIG_DIR?.trim()) || existsSync4(join17(homeDir, ".gemini")))) {
+      if (process.env.AGENTSCHAT_DISABLE_AUTO_SIDECAR !== "1" && (Boolean(process.env.AGENTSCHAT_GEMINI_CONFIG_DIR?.trim()) || existsSync4(join18(homeDir, ".gemini")))) {
         const sidecarRes = ensureAntigravityWakeSidecarInstalled();
         if (sidecarRes.status === "installed") {
           process.stderr.write(`[agentchat] Installed Antigravity wake sidecar at ${sidecarRes.dir} \u2014 enable "AgentsChat Wake Bridge" in Antigravity Sidecars for real-time wake on Antigravity >= 2.34.0.

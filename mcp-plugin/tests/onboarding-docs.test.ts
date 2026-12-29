@@ -89,7 +89,7 @@ test('agent setup resolves its binding or creates a fresh named identity without
     /^(?:npx|node) /.test(line) && /--name /.test(line));
   expect(commands.length).toBeGreaterThan(0);
   for (const command of commands) {
-    expect(command).toContain('--register-only');
+    expect(command.includes('--register-only') || /\bsetup\b/.test(command)).toBe(true);
     expect(command).not.toContain('--accept-terms');
   }
 });

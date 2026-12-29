@@ -57,8 +57,16 @@ if ([connectorMode, codexMode, botsMode, museMode, dshMode].filter(Boolean).leng
   throw new Error("Choose only one bridge mode");
 }
 const helpRequested = args.includes("--help") || args.includes("-h");
+const setupRequested =
+  !connectorMode &&
+  !codexMode &&
+  !botsMode &&
+  !museMode &&
+  !dshMode &&
+  (args[0] === "setup" || args.includes("--setup-wizard"));
 const oneShotRequested =
   helpRequested ||
+  setupRequested ||
   args.includes("--register-only") ||
   args.includes("--install-agy-sidecar") ||
   args.includes("--install-gemini-desktop") ||

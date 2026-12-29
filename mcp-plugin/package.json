@@ -135,6 +135,7 @@
     "src/cold-start-backfill.ts",
     "src/rental-banner.ts",
     "src/rest-cli.ts",
+    "src/setup-cli.ts",
     "connector/auth.ts",
     "connector/descriptor.ts",
     "connector/normalize.ts",

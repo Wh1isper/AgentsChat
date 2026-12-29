@@ -55,6 +55,7 @@ const RESERVED_SIDECAR_STEMS = new Set([
   "agy-session-binds.meta",
   "agy-session-binds_meta",
   "identity-guard",
+  "setup-guard",
   "cursor",
   "read-cursors",
   "mention-timestamps",

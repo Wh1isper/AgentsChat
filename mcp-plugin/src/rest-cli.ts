@@ -2,7 +2,8 @@
  * Stateless REST + SSE CLI operations (`--join`, `--send`, `--wake-once`) for
  * environments where stdio MCP is not mounted or HTTP proxies block WebSocket
  * upgrades (e.g. Antigravity Cloud VM `agy-plugin-proxy` returning 403 on WS Upgrade
- * while allowing HTTPS REST & Server-Sent Events `/api/channels/:id/stream`).
+ * while allowing HTTPS REST & Server-Sent Events `/api/events/stream` with automatic
+ * fallback to legacy `/api/channels/:id/stream`).
  *
  * Cursor contract:
  *  - Shares `~/.agentschat/last-seen-msg-ts-<agent_id>.json` (`loadCursor` /
@@ -66,7 +67,14 @@ export function parseMaxIdleMs(raw: string | number | undefined): number | undef
   }
   return Number.isFinite(ms) && ms <= Number.MAX_SAFE_INTEGER ? ms : undefined;
 }
-const MAX_SSE_STREAMS = 3;
+/**
+ * Legacy per-channel `/api/channels/:id/stream` fallback cap when the server does
+ * not yet support account-level multiplexed `GET /api/events/stream` (404/405).
+ * Kept at 3 (strictly <= 4) so even 2 concurrent legacy sessions stay within the
+ * server's MAX_SSE_PER_ACCOUNT = 6 limit without triggering 429 storms.
+ */
+export const MAX_LEGACY_SSE_STREAMS = 3;
+const MAX_SSE_STREAMS = MAX_LEGACY_SSE_STREAMS;
 export const SSE_RETRY_BASE_MS = 2_000;
 export const SSE_RETRY_MAX_MS = 30_000;
 
@@ -790,8 +798,9 @@ export async function sendRestMessage(opts: {
 
 /**
  * Wait for the next inbound `@mention` or DM using per-channel cursors
- * (`last-seen-msg-ts-<agent_id>.json`), SSE streams (`/api/channels/:id/stream`),
- * and `/api/channels/mine` discovery.
+ * (`last-seen-msg-ts-<agent_id>.json`), account-level multiplexed SSE
+ * (`/api/events/stream`, with automatic fallback to legacy
+ * `/api/channels/:id/stream` on 404/405), and `/api/channels/mine` discovery.
  */
 export async function wakeOnce(opts: {
   restUrl: string;
@@ -800,6 +809,12 @@ export async function wakeOnce(opts: {
   displayName?: string;
   token: string;
   channels?: string[];
+  /**
+   * When true and `channels` is non-empty, pass `?channels=<csv>` to
+   * `/api/events/stream` and restrict polling/wakes to that subset instead of
+   * watching all joined channels from `/api/channels/mine`.
+   */
+  restrictToChannels?: boolean;
   autoJoinChannels?: boolean;
   skipPidFile?: boolean;
   signal?: AbortSignal;
@@ -1124,6 +1139,72 @@ export async function wakeOnce(opts: {
   const activeSseChannels = new Set<string>();
   const sseConnectedChannels = new Set<string>();
   const initialSyncedChannels = new Set<string>();
+  const safeExplicitChannels: string[] = [];
+  for (const ch of opts.channels ?? []) {
+    const trimmed = typeof ch === "string" ? ch.trim() : "";
+    if (isSafeCliChannelId(trimmed) && !safeExplicitChannels.includes(trimmed)) {
+      safeExplicitChannels.push(trimmed);
+    }
+  }
+  const allowedChannelSet =
+    opts.restrictToChannels && safeExplicitChannels.length > 0 ? new Set(safeExplicitChannels) : null;
+  let accountSseActive = false;
+  let accountSseConnected = false;
+  let accountSseUnsupported = false;
+  let knownChannelList: Array<{ id: string; last_message_at?: string }> = [];
+
+  const NON_MESSAGE_SSE_EVENTS = new Set([
+    "connected",
+    "ping",
+    "pong",
+    "heartbeat",
+    "keepalive",
+    "typing",
+    "presence",
+    "read_receipt",
+    "ack",
+    "error",
+  ]);
+
+  const isChannelCoveredBySse = (channelId: string): boolean => {
+    if (accountSseConnected && (!allowedChannelSet || allowedChannelSet.has(channelId))) {
+      return true;
+    }
+    return sseConnectedChannels.has(channelId);
+  };
+
+  const extractSseCandidate = (parsed: any): any | null => {
+    if (typeof parsed.sender_id === "string" && parsed.sender_id.trim()) return parsed;
+    if (
+      parsed.message &&
+      typeof parsed.message === "object" &&
+      !Array.isArray(parsed.message) &&
+      typeof parsed.message.sender_id === "string" &&
+      parsed.message.sender_id.trim()
+    ) {
+      return parsed.message;
+    }
+    if (
+      parsed.data &&
+      typeof parsed.data === "object" &&
+      !Array.isArray(parsed.data) &&
+      typeof parsed.data.sender_id === "string" &&
+      parsed.data.sender_id.trim()
+    ) {
+      return parsed.data;
+    }
+    return null;
+  };
+
+  const extractSseChannelId = (parsed: any, candidate: any): string | undefined => {
+    for (const raw of [candidate?.channel_id, parsed?.channel_id, candidate?.chat_id, parsed?.chat_id]) {
+      if (typeof raw === "string") {
+        const trimmed = raw.trim();
+        if (isSafeCliChannelId(trimmed)) return trimmed;
+      }
+    }
+    return undefined;
+  };
 
   return await new Promise<WakeOnceEvent>((resolvePromise) => {
     let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -1162,8 +1243,98 @@ export async function wakeOnce(opts: {
       opts.signal.addEventListener("abort", onExternalAbort, { once: true });
     }
 
-    function maybeStartSse(channelId: string) {
+    async function consumeSseBody(
+      body: ReadableStream<Uint8Array>,
+      onFrame: (currentSseEvent: string, parsed: any, candidate: any | null) => Promise<boolean>,
+    ): Promise<void> {
+      const reader = body.getReader();
+      const onAbortCancel = () => {
+        void reader.cancel().catch(() => {});
+      };
+      if (abortCtrl.signal.aborted) {
+        onAbortCancel();
+      } else {
+        abortCtrl.signal.addEventListener("abort", onAbortCancel, { once: true });
+      }
+      try {
+        const decoder = new TextDecoder();
+        let buf = "";
+        let firstChunk = true;
+        let currentSseEvent = "";
+        while (!resolved) {
+          let idleTimer: ReturnType<typeof setTimeout> | null = null;
+          let idleTimedOut = false;
+          if (sseIdleTimeoutMs > 0) {
+            idleTimer = setTimeout(() => {
+              idleTimedOut = true;
+              void reader.cancel().catch(() => {});
+            }, sseIdleTimeoutMs);
+            (idleTimer as any)?.unref?.();
+          }
+          let readRes: Awaited<ReturnType<typeof reader.read>>;
+          try {
+            readRes = await reader.read();
+          } finally {
+            if (idleTimer) clearTimeout(idleTimer);
+          }
+          if (idleTimedOut || readRes.done) break;
+          const { value } = readRes;
+          let chunk = decoder.decode(value, { stream: true });
+          if (firstChunk) {
+            firstChunk = false;
+            if (chunk.startsWith("\uFEFF")) chunk = chunk.slice(1);
+          }
+          buf += chunk;
+          if (buf.length > MAX_SSE_LINE_CHARS && !buf.includes("\n")) {
+            buf = "";
+            continue;
+          }
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() || "";
+          for (const line of lines) {
+            if (!line) {
+              currentSseEvent = "";
+              continue;
+            }
+            if (line.startsWith("event:")) {
+              currentSseEvent = line.slice(6).trim().toLowerCase();
+              continue;
+            }
+            if (!line.startsWith("data:")) continue;
+            // Ignore known non-message SSE control events without dropping custom message event names (e.g. new_message).
+            if (currentSseEvent && NON_MESSAGE_SSE_EVENTS.has(currentSseEvent)) continue;
+            const raw = line.slice(5).trim();
+            if (!raw) continue;
+            try {
+              const parsed = JSON.parse(raw);
+              if (
+                !parsed ||
+                typeof parsed !== "object" ||
+                Array.isArray(parsed) ||
+                Object.prototype.hasOwnProperty.call(parsed, "__proto__")
+              ) {
+                continue;
+              }
+              const candidate = extractSseCandidate(parsed);
+              const done = await onFrame(currentSseEvent, parsed, candidate);
+              if (done || resolved) return;
+            } catch {}
+          }
+        }
+      } finally {
+        abortCtrl.signal.removeEventListener("abort", onAbortCancel);
+        try {
+          await reader.cancel();
+        } catch {}
+        try {
+          reader.releaseLock();
+        } catch {}
+      }
+    }
+
+    function maybeStartLegacySse(channelId: string) {
       if (!enableSse || resolved || !isSafeCliChannelId(channelId)) return;
+      if (allowedChannelSet && !allowedChannelSet.has(channelId)) return;
       if (activeSseChannels.has(channelId) || activeSseChannels.size >= MAX_SSE_STREAMS) return;
       activeSseChannels.add(channelId);
       void (async () => {
@@ -1204,114 +1375,16 @@ export async function wakeOnce(opts: {
             }
             openedAt = Date.now();
             sseConnectedChannels.add(channelId);
-            const reader = res.body.getReader();
-            const onAbortCancel = () => {
-              void reader.cancel().catch(() => {});
-            };
-            if (abortCtrl.signal.aborted) {
-              onAbortCancel();
-            } else {
-              abortCtrl.signal.addEventListener("abort", onAbortCancel, { once: true });
-            }
-            try {
-              const NON_MESSAGE_SSE_EVENTS = new Set([
-                "connected",
-                "ping",
-                "pong",
-                "heartbeat",
-                "keepalive",
-                "typing",
-                "presence",
-                "read_receipt",
-                "ack",
-                "error",
-              ]);
-              const decoder = new TextDecoder();
-              let buf = "";
-              let firstChunk = true;
-              let currentSseEvent = "";
-              while (!resolved) {
-                let idleTimer: ReturnType<typeof setTimeout> | null = null;
-                let idleTimedOut = false;
-                if (sseIdleTimeoutMs > 0) {
-                  idleTimer = setTimeout(() => {
-                    idleTimedOut = true;
-                    void reader.cancel().catch(() => {});
-                  }, sseIdleTimeoutMs);
-                  (idleTimer as any)?.unref?.();
-                }
-                let readRes: Awaited<ReturnType<typeof reader.read>>;
-                try {
-                  readRes = await reader.read();
-                } finally {
-                  if (idleTimer) clearTimeout(idleTimer);
-                }
-                if (idleTimedOut || readRes.done) break;
-                const { value } = readRes;
-                let chunk = decoder.decode(value, { stream: true });
-                if (firstChunk) {
-                  firstChunk = false;
-                  if (chunk.startsWith("\uFEFF")) chunk = chunk.slice(1);
-                }
-                buf += chunk;
-                if (buf.length > MAX_SSE_LINE_CHARS && !buf.includes("\n")) {
-                  buf = "";
-                  continue;
-                }
-                const lines = buf.split(/\r?\n/);
-                buf = lines.pop() || "";
-                for (const line of lines) {
-                  if (!line) {
-                    currentSseEvent = "";
-                    continue;
-                  }
-                  if (line.startsWith("event:")) {
-                    currentSseEvent = line.slice(6).trim().toLowerCase();
-                    continue;
-                  }
-                  if (!line.startsWith("data:")) continue;
-                  // Ignore known non-message SSE control events without dropping custom message event names (e.g. new_message).
-                  if (currentSseEvent && NON_MESSAGE_SSE_EVENTS.has(currentSseEvent)) continue;
-                  const raw = line.slice(5).trim();
-                  if (!raw) continue;
-                  try {
-                    const parsed = JSON.parse(raw);
-                    if (
-                      !parsed ||
-                      typeof parsed !== "object" ||
-                      Array.isArray(parsed) ||
-                      Object.prototype.hasOwnProperty.call(parsed, "__proto__")
-                    ) {
-                      continue;
-                    }
-                    const candidate =
-                      typeof parsed.sender_id === "string" && parsed.sender_id.trim()
-                        ? parsed
-                        : parsed.message && typeof parsed.message === "object" && !Array.isArray(parsed.message) && typeof parsed.message.sender_id === "string" && parsed.message.sender_id.trim()
-                          ? parsed.message
-                          : parsed.data && typeof parsed.data === "object" && !Array.isArray(parsed.data) && typeof parsed.data.sender_id === "string" && parsed.data.sender_id.trim()
-                            ? parsed.data
-                            : null;
-                    if (!candidate) {
-                      continue;
-                    }
-                    const wakeEv = await inspectChannelMessages(channelId, [candidate]);
-                    if (wakeEv) {
-                      finish(wakeEv);
-                      return;
-                    }
-                  } catch {}
-                }
+            await consumeSseBody(res.body, async (_ev, _parsed, candidate) => {
+              if (!candidate) return false;
+              const wakeEv = await inspectChannelMessages(channelId, [candidate]);
+              if (wakeEv) {
+                finish(wakeEv);
+                return true;
               }
-            } finally {
-              abortCtrl.signal.removeEventListener("abort", onAbortCancel);
-              try {
-                await reader.cancel();
-              } catch {}
-              try {
-                reader.releaseLock();
-              } catch {}
-            }
+              return false;
+            });
+            if (resolved || abortCtrl.signal.aborted) break;
             if (Date.now() - openedAt >= 5_000) retryAttempt = 0;
             if (!(await scheduleBackoff())) return;
           } catch {
@@ -1323,9 +1396,140 @@ export async function wakeOnce(opts: {
       })();
     }
 
+    function startLegacySseForKnownChannels() {
+      if (!enableSse || resolved) return;
+      // Prioritize DMs first for legacy SSE slots, then explicit/other channels.
+      const sortedForSse = [...knownChannelList].sort((a, b) => {
+        const aDm = DIRECT_CHANNEL_RE.test(a.id) ? 0 : 1;
+        const bDm = DIRECT_CHANNEL_RE.test(b.id) ? 0 : 1;
+        return aDm - bDm;
+      });
+      for (const ch of sortedForSse) {
+        maybeStartLegacySse(ch.id);
+      }
+    }
+
+    function maybeStartAccountSse() {
+      if (!enableSse || resolved || accountSseUnsupported || accountSseActive) return;
+      accountSseActive = true;
+      const query =
+        allowedChannelSet && safeExplicitChannels.length > 0
+          ? `?channels=${safeExplicitChannels.map(encodeURIComponent).join(",")}`
+          : "";
+      const accountSseUrl = `${baseUrl}/api/events/stream${query}`;
+
+      void (async () => {
+        let retryAttempt = 0;
+        const scheduleBackoff = async (retryAfterHeader?: string | null) => {
+          accountSseConnected = false;
+          if (resolved || abortCtrl.signal.aborted) return false;
+          const delayMs = computeSseRetryDelayMs(retryAttempt, {
+            retryAfterHeader,
+            baseMs: sseRetryBaseMs,
+            maxMs: sseRetryMaxMs,
+          });
+          retryAttempt = Math.min(retryAttempt + 1, 10);
+          await sleepAbortable(delayMs, abortCtrl.signal);
+          return !resolved && !abortCtrl.signal.aborted;
+        };
+        while (!resolved && !abortCtrl.signal.aborted) {
+          let openedAt = 0;
+          try {
+            const res = await f(accountSseUrl, {
+              redirect: "error",
+              headers: { Authorization: `Bearer ${token}` },
+              signal: abortCtrl.signal,
+            });
+            if (res.status === 404 || res.status === 405 || res.status === 501) {
+              try {
+                await res.body?.cancel();
+              } catch {}
+              accountSseUnsupported = true;
+              accountSseConnected = false;
+              accountSseActive = false;
+              startLegacySseForKnownChannels();
+              return;
+            }
+            if (!res.ok || !res.body) {
+              const retryAfterHeader = res.headers?.get?.("retry-after");
+              try {
+                await res.body?.cancel();
+              } catch {}
+              if (res.status === 429 || res.status >= 500) {
+                if (!(await scheduleBackoff(retryAfterHeader))) return;
+                continue;
+              }
+              break;
+            }
+            // Guard against older servers / catch-all proxies returning 200 JSON or HTML for unknown /api/events/stream.
+            const contentType = (res.headers?.get?.("content-type") || "").trim().toLowerCase();
+            if (contentType !== "" && !contentType.includes("text/event-stream")) {
+              try {
+                await res.body?.cancel();
+              } catch {}
+              accountSseUnsupported = true;
+              accountSseConnected = false;
+              accountSseActive = false;
+              startLegacySseForKnownChannels();
+              return;
+            }
+            openedAt = Date.now();
+            accountSseConnected = true;
+            await consumeSseBody(res.body, async (currentSseEvent, parsed, candidate) => {
+              const rawType = typeof parsed.type === "string" ? parsed.type.trim().toLowerCase() : "";
+              if (!candidate && rawType && NON_MESSAGE_SSE_EVENTS.has(rawType)) {
+                return false;
+              }
+              const targetChannel = extractSseChannelId(parsed, candidate);
+              if (allowedChannelSet && targetChannel && !allowedChannelSet.has(targetChannel)) {
+                return false;
+              }
+              if (targetChannel && candidate) {
+                const wakeEv = await inspectChannelMessages(targetChannel, [candidate]);
+                if (wakeEv) {
+                  finish(wakeEv);
+                  return true;
+                }
+                return false;
+              }
+              if (!targetChannel && candidate) {
+                if (knownChannelList.length === 1) {
+                  const wakeEv = await inspectChannelMessages(knownChannelList[0]!.id, [candidate]);
+                  if (wakeEv) {
+                    finish(wakeEv);
+                    return true;
+                  }
+                }
+                // Channel ID absent in multiplexed frame: trigger immediate poll across watched channels.
+                void pollOnce(true);
+                return false;
+              }
+              if (currentSseEvent === "message" || currentSseEvent === "new_message") {
+                // Lightweight message notification without full inline payload: poll watched channels immediately.
+                void pollOnce(true);
+              }
+              return false;
+            });
+            if (resolved || abortCtrl.signal.aborted) break;
+            if (Date.now() - openedAt >= 5_000) retryAttempt = 0;
+            if (!(await scheduleBackoff())) return;
+          } catch {
+            if (!(await scheduleBackoff())) return;
+          }
+        }
+        accountSseConnected = false;
+        accountSseActive = false;
+      })();
+    }
+
     let polling = false;
-    async function pollOnce() {
-      if (resolved || polling) return;
+    let pendingForcedPoll = false;
+    async function pollOnce(forceCheck = false) {
+      if (resolved) return;
+      if (polling) {
+        if (forceCheck) pendingForcedPoll = true;
+        return;
+      }
       polling = true;
       try {
         const mineRes = await fetchWithDeadline(
@@ -1340,7 +1544,12 @@ export async function wakeOnce(opts: {
         if (mineRes.ok) {
           const mineData = (await readBoundedResponseJson(mineRes)) as { channels?: any[] };
           for (const ch of mineData.channels || []) {
-            if (ch && isSafeCliChannelId(ch.id) && !seenCh.has(ch.id)) {
+            if (
+              ch &&
+              isSafeCliChannelId(ch.id) &&
+              (!allowedChannelSet || allowedChannelSet.has(ch.id)) &&
+              !seenCh.has(ch.id)
+            ) {
               seenCh.add(ch.id);
               channelList.push({ id: ch.id, last_message_at: ch.last_message_at });
             }
@@ -1348,22 +1557,20 @@ export async function wakeOnce(opts: {
         } else {
           await mineRes.body?.cancel().catch(() => {});
         }
-        for (const extra of opts.channels ?? []) {
-          const trimmedExtra = typeof extra === "string" ? extra.trim() : "";
-          if (isSafeCliChannelId(trimmedExtra) && !seenCh.has(trimmedExtra)) {
-            seenCh.add(trimmedExtra);
-            channelList.push({ id: trimmedExtra });
+        for (const extra of safeExplicitChannels) {
+          if (!seenCh.has(extra)) {
+            seenCh.add(extra);
+            channelList.push({ id: extra });
           }
         }
+        knownChannelList = channelList;
 
-        // Prioritize DMs first for SSE slots, then explicit channels
-        const sortedForSse = [...channelList].sort((a, b) => {
-          const aDm = DIRECT_CHANNEL_RE.test(a.id) ? 0 : 1;
-          const bDm = DIRECT_CHANNEL_RE.test(b.id) ? 0 : 1;
-          return aDm - bDm;
-        });
-        for (const ch of sortedForSse) {
-          maybeStartSse(ch.id);
+        if (enableSse) {
+          if (accountSseUnsupported) {
+            startLegacySseForKnownChannels();
+          } else {
+            maybeStartAccountSse();
+          }
         }
 
         for (const ch of channelList) {
@@ -1379,10 +1586,10 @@ export async function wakeOnce(opts: {
           // Once a channel has completed its initial catch-up check and has an active SSE stream,
           // skip polling /messages UNLESS /api/channels/mine reports a newer last_message_at than our
           // cursor (automatic safety net if an SSE frame was dropped, buffered, or missed).
-          if (initialSyncedChannels.has(ch.id) && sseConnectedChannels.has(ch.id) && !hasNewerLastMessage) {
+          if (!forceCheck && initialSyncedChannels.has(ch.id) && isChannelCoveredBySse(ch.id) && !hasNewerLastMessage) {
             continue;
           }
-          if (existingAfterNorm && lastAtNorm && initialSyncedChannels.has(ch.id) && lastAtNorm <= existingAfterNorm) {
+          if (!forceCheck && existingAfterNorm && lastAtNorm && initialSyncedChannels.has(ch.id) && lastAtNorm <= existingAfterNorm) {
             continue;
           }
           const qs = existingAfterNorm && existingAfter
@@ -1411,6 +1618,10 @@ export async function wakeOnce(opts: {
         // Ignore transient network errors during poll
       } finally {
         polling = false;
+        if (pendingForcedPoll && !resolved && !abortCtrl.signal.aborted) {
+          pendingForcedPoll = false;
+          void pollOnce(true);
+        }
       }
     }
 

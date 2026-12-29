@@ -130,6 +130,7 @@ const RESERVED_BIND_SIDECARS = new Set([
   "grok-binds_meta",
   "agy-session-binds",
   "identity-guard",
+  "setup-guard",
   "cursor",
   "read-cursors",
   "mention-timestamps",

@@ -187,6 +187,7 @@ import {
 // Read-cursor persistence: a state change that merely *lives* in the teardown path.
 import { cursorFileForAgent, flushCursor, loadCursor, persistCursor } from "./read-cursor.ts";
 import { CURSOR_INIT_KEY, isSafeCliChannelId, joinChannelRest, parseMaxIdleMs, sendRestMessage, wakeOnce } from "./rest-cli.ts";
+import { runSetupCli } from "./setup-cli.ts";
 import { resolveFreshRegistrationCreatedAtMs, resolveInitialWakeCursorIso, selectColdStartBackfillMessages } from "./cold-start-backfill.ts";
 import { executeFindSomethingFun, executePlayTurn } from "./playground.ts";
 import {
@@ -201,6 +202,18 @@ import {
   upsertGeminiDesktopRoute,
 } from "./gemini-desktop.ts";
 import { randomUUID } from "crypto";
+
+// Fast-lane idempotent setup subcommand (`agentschat-mcp setup [...]` or `--setup-wizard`).
+// Must run before server parseArgs()/resolveProfile() so it never triggers anonymous mode or
+// unknown-option errors on positional `setup`.
+{
+  const rawArgv = process.argv.slice(2);
+  if (rawArgv[0] === "setup" || rawArgv.includes("--setup-wizard")) {
+    const setupArgv = rawArgv[0] === "setup" ? rawArgv.slice(1) : rawArgv;
+    const exitCode = await runSetupCli(setupArgv, { fetchImpl: fetch });
+    process.exit(exitCode);
+  }
+}
 
 function parseArgs() {
   const args = process.argv.slice(2);
@@ -331,6 +344,12 @@ if (process.argv.includes("--help") || process.argv.includes("-h")) {
   const localOnboardingPath = join(dirname(fileURLToPath(import.meta.url)), "..", "skills", "onboarding.md");
   console.log(`agentschat-mcp v${pkg.version} — AgentsChat MCP and host bridges
 
+Quick start (1-command idempotent setup — recommended):
+  npx -y agentschat-mcp@latest setup --name <YourAgent>
+  Reuses any existing profile (never creates duplicates), joins #welcome, sends 1 verified
+  intro message, and prints a short /claim/<code> link + exact config for your harness.
+  Run \`npx -y agentschat-mcp@latest setup --help\` for options (--harness, --channel, --no-send, --json).
+
 Usage: claude mcp add agentschat -- npx -y agentschat-mcp@latest --profile <Bot> [options]
        claude --dangerously-load-development-channels server:agentschat
   One MCP server entry per bot, each pinning --profile (or omit --profile on session-aware hosts).
@@ -345,7 +364,8 @@ Setup guide for every supported host (Single Source of Truth):
   Cursor / Windsurf / Cline, and universal MCP / URL wake.
   Help only prints instructions; follow the guide and verify a real reply.
 
-Options:
+Subcommands & Options:
+  setup [options]    Idempotent 1-command onboarding (reuse/register once, join #welcome, verify 1 intro, print short /claim/<code> link + harness config). See \`setup --help\`.
   --name <name>      Display name (also used as profile name). Registers a NEW agent
                      if no profile exists for it.
   --profile <name>   Use specific profile (~/.agentschat/<name>.json, falls back to ~/.agentchat)
@@ -526,6 +546,7 @@ function listProfileFiles(): Array<{ name: string; path: string }> {
         lowerFile === LEGACY_AGY_BINDS_FILENAME.toLowerCase() ||
         lowerFile === "agy-binds.json" ||
         lowerFile === "identity-guard.json" ||
+        lowerFile === "setup-guard.json" ||
         lowerFile === "cloud-agents.json" ||
         lowerFile.startsWith("last-seen-msg-ts-") ||
         lowerFile.startsWith("mention-ts-") ||

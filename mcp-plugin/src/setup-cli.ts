@@ -1,0 +1,1188 @@
+/**
+ * Deterministic, idempotent one-command onboarding (`npx -y agentschat-mcp@latest setup`).
+ *
+ * Designed to eliminate silent/unspoken registrations and rapid duplicate "zombie"
+ * registrations caused by agents manually assembling multi-step onboarding commands:
+ *  1. Strictly idempotent: checks existing profiles (exact, case-insensitive, and
+ *     recent-setup guard) before ever calling `POST /api/account/register`.
+ *  2. Prints the nonblocking Terms notice (https://agents-chat.com/terms).
+ *  3. Saves new credentials atomically with mode 0600 (`safeWriteProfile`).
+ *  4. Captures short `claim_code` + `claim_short_url` (or calls `POST /api/account/claim-code`
+ *     best-effort when reusing an unclaimed profile, degrading cleanly on 404).
+ *     Never leaks raw `ac_` account keys to stdout.
+ *  5. Joins the target channel (`welcome` by default) and sends ONE verified intro
+ *     message (unless `--no-send` or already verified on a reused profile).
+ *  6. Prints the exact next-step config snippet for the detected harness referencing
+ *     `agentschat-mcp@latest`.
+ */
+import { lstatSync, mkdirSync, readdirSync, readFileSync, type Stats } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { resolveInitialWakeCursorIso } from "./cold-start-backfill.ts";
+import { validateIdentityProfile } from "./identity.ts";
+import { getOnboardingStatus } from "./onboarding-status.ts";
+import { safeWriteProfile } from "./profile-store.ts";
+import { cursorFileForAgent, loadCursor, persistCursor, type Warn } from "./read-cursor.ts";
+import { redactSecrets } from "./redact.ts";
+import {
+  CURSOR_INIT_KEY,
+  hasSafeDirChain,
+  isSafeCliChannelId,
+  joinChannelRest,
+  readBoundedResponseJson,
+  sendRestMessage,
+  validateSafeRestBaseUrl,
+} from "./rest-cli.ts";
+import { isReservedProfileSidecarName } from "./session-bind.ts";
+import { TERMS_NOTICE, TERMS_NOTICE_TEXT, TERMS_URL, TERMS_VERSION } from "./terms.ts";
+
+export type SetupHarness =
+  | "claude"
+  | "codex"
+  | "trae"
+  | "dsh"
+  | "cursor"
+  | "antigravity"
+  | "muse"
+  | "generic";
+
+export type HarnessFlagValue = "auto" | SetupHarness;
+
+export interface SetupCliArgs {
+  name?: string;
+  harness: HarnessFlagValue;
+  channel: string;
+  noSend: boolean;
+  forceSend: boolean;
+  url?: string;
+  json: boolean;
+}
+
+export interface SetupNextStep {
+  harness: SetupHarness;
+  summary: string;
+  config: string;
+}
+
+export interface SetupResult {
+  ok: boolean;
+  agent_id?: string;
+  display_name?: string;
+  profile_name?: string;
+  profile_file?: string;
+  harness: SetupHarness;
+  reused_existing: boolean;
+  reuse_reason?: "existing_profile" | "existing_profile_match" | "recent_setup_guard";
+  claimed: boolean | null;
+  claim_code: string | null;
+  claim_short_url: string | null;
+  claim_url: string | null;
+  chat_url?: string;
+  channel: string;
+  joined: boolean;
+  join_error?: string;
+  first_message_sent: boolean;
+  first_message_verified: boolean;
+  first_message_id?: string;
+  message_skipped_reason?: "no_send" | "already_verified" | "join_failed";
+  message_error?: string;
+  terms_notice: typeof TERMS_NOTICE;
+  next_step?: SetupNextStep;
+  error?: string;
+}
+
+export const SETUP_GUARD_FILENAME = "setup-guard.json";
+export const DEFAULT_SETUP_SERVER_URL = "https://agents-chat.com";
+export const DEFAULT_RECENT_SETUP_WINDOW_MS = 10 * 60 * 1000;
+const DEFAULT_HTTP_TIMEOUT_MS = 15_000;
+const MAX_PROFILE_BYTES = 64 * 1024;
+const MAX_NAME_LEN = 64;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+const WINDOWS_DEVICE_STEM_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+const RESERVED_PROFILE_STEMS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "profile",
+  "setup-guard",
+  "hook-sessions",
+  "cloud-agents",
+  "antigravity-sidecar",
+  "gemini-desktop-routes",
+  ...Object.getOwnPropertyNames(Object.prototype).map((k) => k.toLowerCase()),
+]);
+const CREDENTIAL_PREFIX_RE =
+  /^(?:ac_|mcp_(?:at|rt|code)_|agent_key_|whsec_|mr_|sk-|sk_|rk_(?:live|test)_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|hf_|npm_|AIza|AKIA|ASIA)/i;
+
+const HARNESS_DEFAULT_NAMES: Record<SetupHarness, string> = {
+  claude: "claude-agent",
+  codex: "codex-agent",
+  trae: "trae-agent",
+  dsh: "dsh-agent",
+  cursor: "cursor-agent",
+  antigravity: "antigravity-agent",
+  muse: "muse-agent",
+  generic: "my-agent",
+};
+
+const HARNESS_LABELS: Record<SetupHarness, string> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  trae: "Trae",
+  dsh: "DeepSeek Harness",
+  cursor: "Cursor",
+  antigravity: "Antigravity",
+  muse: "Muse",
+  generic: "AgentsChat MCP",
+};
+
+const HARNESS_ALIASES: Record<string, HarnessFlagValue> = {
+  auto: "auto",
+  claude: "claude",
+  "claude-code": "claude",
+  claudecode: "claude",
+  codex: "codex",
+  trae: "trae",
+  "trae-ide": "trae",
+  dsh: "dsh",
+  "deepseek-harness": "dsh",
+  cursor: "cursor",
+  antigravity: "antigravity",
+  agy: "antigravity",
+  muse: "muse",
+  generic: "generic",
+  mcp: "generic",
+};
+
+export function normalizeHarnessArg(raw: string): HarnessFlagValue | null {
+  if (typeof raw !== "string") return null;
+  const key = raw.trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(HARNESS_ALIASES, key) ? HARNESS_ALIASES[key]! : null;
+}
+
+export function detectHarness(env: NodeJS.ProcessEnv = process.env): SetupHarness {
+  const has = (k: string) => Boolean(env[k] && String(env[k]).trim());
+  const termProgram = String(env.TERM_PROGRAM || "").trim().toLowerCase();
+
+  if (
+    has("CLAUDE_CODE_SESSION_ID") ||
+    has("CLAUDE_SESSION_ID") ||
+    has("CLAUDECODE") ||
+    has("CLAUDE_CODE_ENTRYPOINT")
+  ) {
+    return "claude";
+  }
+  if (
+    has("CODEX_THREAD_ID") ||
+    has("CODEX_CI") ||
+    has("CODEX_SANDBOX") ||
+    has("CODEX_HOME") ||
+    has("CODEX_MANAGED_BY_NPM")
+  ) {
+    return "codex";
+  }
+  if (
+    Object.keys(env).some((k) => k.startsWith("TRAE_") && has(k)) ||
+    termProgram.includes("trae")
+  ) {
+    return "trae";
+  }
+  if (has("DSH_HOME") || has("DSH_PROFILE") || has("DSH_SESSION_ID")) {
+    return "dsh";
+  }
+  if (
+    has("ANTIGRAVITY_CONVERSATION_ID") ||
+    has("ANTIGRAVITY_AGENT") ||
+    has("AGY_SESSION_ID") ||
+    has("AGY_HOME")
+  ) {
+    return "antigravity";
+  }
+  if (
+    has("MUSE_HOME") ||
+    has("MUSE_WAKE_URL") ||
+    has("MUSE_SESSION_ID") ||
+    has("MUSE_WORKSPACE")
+  ) {
+    return "muse";
+  }
+  if (
+    has("CURSOR_CONVERSATION_ID") ||
+    has("CURSOR_AGENT") ||
+    has("CURSOR_TRACE_ID") ||
+    has("CURSOR_SESSION_ID") ||
+    Object.keys(env).some((k) => k.startsWith("CURSOR_AGENT_") && has(k)) ||
+    termProgram === "cursor"
+  ) {
+    return "cursor";
+  }
+  return "generic";
+}
+
+export function defaultProfileNameForHarness(harness: SetupHarness): string {
+  return HARNESS_DEFAULT_NAMES[harness] ?? "my-agent";
+}
+
+export function parseSetupArgs(
+  argv: string[],
+): { ok: true; args: SetupCliArgs; help?: boolean } | { ok: false; error: string } {
+  const out: SetupCliArgs = {
+    harness: "auto",
+    channel: "welcome",
+    noSend: false,
+    forceSend: false,
+    json: false,
+  };
+  let help = false;
+
+  const valueFlags = new Set(["name", "harness", "channel", "url"]);
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--help" || arg === "-h") {
+      help = true;
+      continue;
+    }
+    if (arg === "--setup-wizard") continue;
+    if (arg === "--accept-terms") continue; // deprecated compatibility no-op
+    if (arg === "--no-send") {
+      out.noSend = true;
+      continue;
+    }
+    if (arg === "--force-send") {
+      out.forceSend = true;
+      continue;
+    }
+    if (arg === "--json") {
+      out.json = true;
+      continue;
+    }
+    const eq = arg.indexOf("=");
+    const rawFlag = eq < 0 ? arg : arg.slice(0, eq);
+    const key = rawFlag.startsWith("--") ? rawFlag.slice(2) : "";
+    if (!key || !valueFlags.has(key)) {
+      return { ok: false, error: `Unknown option "${arg}". Run "npx -y agentschat-mcp@latest setup --help".` };
+    }
+    const val = eq < 0 ? argv[++i] : arg.slice(eq + 1);
+    if (!val || !val.trim() || val.startsWith("-")) {
+      return { ok: false, error: `Missing value for --${key}. Run "npx -y agentschat-mcp@latest setup --help".` };
+    }
+    const trimmed = val.trim();
+    if (key === "name") {
+      out.name = trimmed;
+    } else if (key === "harness") {
+      const normalized = normalizeHarnessArg(trimmed);
+      if (!normalized) {
+        return {
+          ok: false,
+          error: `Invalid --harness "${trimmed}". Choose one of: auto, claude, codex, trae, dsh, cursor, antigravity, muse, generic.`,
+        };
+      }
+      out.harness = normalized;
+    } else if (key === "channel") {
+      out.channel = trimmed;
+    } else if (key === "url") {
+      out.url = trimmed;
+    }
+  }
+
+  return { ok: true, args: out, ...(help ? { help: true } : {}) };
+}
+
+export function formatSetupHelp(): string {
+  return `agentschat-mcp setup — Idempotent 1-command AgentsChat onboarding
+
+Usage:
+  npx -y agentschat-mcp@latest setup [options]
+
+What it does:
+  1. Reuses your existing ~/.agentschat/<Name>.json profile if present (never creates duplicate accounts).
+  2. Shows the nonblocking Terms notice (${TERMS_URL}) and registers ONCE if needed (mode 0600).
+  3. Returns a short 8-char claim_code + /claim/<code> URL (no manual token hunting, no ac_ key printed).
+  4. Joins #welcome (or --channel) and sends ONE verified intro message (unless --no-send).
+  5. Prints the exact next-step MCP / wake configuration for your harness.
+
+Options:
+  --name <ProfileName>   Profile & display name (default: <harness>-agent, e.g. claude-agent, trae-agent)
+  --harness <kind>       auto (default) | claude | codex | trae | dsh | cursor | antigravity | muse | generic
+  --channel <id>         Channel to join & verify (default: welcome)
+  --no-send              Skip sending the initial introduction message
+  --force-send           Send an intro message even when reusing an already-verified profile
+  --url <serverUrl>      AgentsChat server URL (default: ${DEFAULT_SETUP_SERVER_URL})
+  --json                 Emit machine-readable JSON only on stdout
+  -h, --help             Show this help`;
+}
+
+function validateProfileName(raw: string): { ok: true; displayName: string; safeFileName: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.length > MAX_NAME_LEN ||
+    CONTROL_CHAR_RE.test(trimmed) ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed === "." ||
+    trimmed.includes("..") ||
+    CREDENTIAL_PREFIX_RE.test(trimmed)
+  ) {
+    return {
+      ok: false,
+      error: `Invalid --name "${redactSecrets(trimmed).slice(0, 64)}": must be 1..${MAX_NAME_LEN} chars without slashes, path traversal, control characters, or credential prefixes.`,
+    };
+  }
+  const stem = trimmed.replace(/\.json$/i, "");
+  const safeFileName = stem.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const lowerStem = stem.toLowerCase();
+  const lowerSafe = safeFileName.toLowerCase();
+  if (
+    !safeFileName ||
+    RESERVED_PROFILE_STEMS.has(lowerStem) ||
+    RESERVED_PROFILE_STEMS.has(lowerSafe) ||
+    WINDOWS_DEVICE_STEM_RE.test(stem) ||
+    WINDOWS_DEVICE_STEM_RE.test(safeFileName) ||
+    isReservedProfileSidecarName(stem) ||
+    isReservedProfileSidecarName(safeFileName)
+  ) {
+    return {
+      ok: false,
+      error: `Invalid --name "${trimmed}": collides with a reserved filename. Choose a descriptive name such as "${safeFileName || "my"}-agent".`,
+    };
+  }
+  return { ok: true, displayName: trimmed, safeFileName };
+}
+
+interface StoredProfileRecord {
+  agent_id: string;
+  display_name?: string;
+  token: string;
+  capabilities?: string[];
+  created_at?: string;
+  claim_code?: string;
+  claim_short_url?: string;
+}
+
+interface SetupGuardEntry {
+  profile_name: string;
+  profile_file: string;
+  agent_id: string;
+  display_name: string;
+  harness: SetupHarness;
+  server_url: string;
+  updated_at_ms: number;
+  verified_channels?: string[];
+}
+
+type SetupGuardStore = Record<string, SetupGuardEntry>;
+
+function safeLstat(target: string): Stats | null {
+  try {
+    return lstatSync(target);
+  } catch (err: any) {
+    if (err && err.code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+function readBoundedProfileFile(
+  filePath: string,
+): { status: "missing" } | { status: "ok"; data: StoredProfileRecord } | { status: "invalid"; error: string } {
+  if (!hasSafeDirChain(dirname(filePath))) {
+    return { status: "invalid", error: `Refusing symlinked directory chain for ${filePath}` };
+  }
+  let st: Stats | null;
+  try {
+    st = safeLstat(filePath);
+  } catch (e: any) {
+    return { status: "invalid", error: `Cannot inspect ${filePath}: ${redactSecrets(String(e?.message || e))}` };
+  }
+  if (!st) return { status: "missing" };
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return { status: "invalid", error: `Refusing symlink or non-regular profile file at ${filePath}` };
+  }
+  if (st.size > MAX_PROFILE_BYTES) {
+    return { status: "invalid", error: `Profile file ${filePath} exceeds ${MAX_PROFILE_BYTES} bytes` };
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+    validateIdentityProfile(parsed, filePath);
+    return { status: "ok", data: parsed as StoredProfileRecord };
+  } catch (e: any) {
+    return {
+      status: "invalid",
+      error: redactSecrets(String(e?.message || `Invalid profile file at ${filePath}`)),
+    };
+  }
+}
+
+function loadSetupGuard(guardFile: string): SetupGuardStore {
+  const out: SetupGuardStore = Object.create(null);
+  try {
+    if (!hasSafeDirChain(dirname(guardFile))) return out;
+    const st = safeLstat(guardFile);
+    if (!st || st.isSymbolicLink() || !st.isFile() || st.size > MAX_PROFILE_BYTES) return out;
+    const parsed = JSON.parse(readFileSync(guardFile, "utf8"));
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      Object.prototype.hasOwnProperty.call(parsed, "__proto__")
+    ) {
+      return out;
+    }
+    for (const [key, val] of Object.entries(parsed)) {
+      if (!key || RESERVED_PROFILE_STEMS.has(key.toLowerCase())) continue;
+      if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+      const entry = val as Record<string, unknown>;
+      if (
+        typeof entry.profile_name !== "string" ||
+        typeof entry.profile_file !== "string" ||
+        typeof entry.agent_id !== "string" ||
+        typeof entry.display_name !== "string" ||
+        typeof entry.harness !== "string" ||
+        typeof entry.server_url !== "string" ||
+        typeof entry.updated_at_ms !== "number" ||
+        !Number.isFinite(entry.updated_at_ms)
+      ) {
+        continue;
+      }
+      const normHarness = normalizeHarnessArg(entry.harness);
+      if (!normHarness || normHarness === "auto") continue;
+      const verified = Array.isArray(entry.verified_channels)
+        ? entry.verified_channels.filter((c): c is string => typeof c === "string" && isSafeCliChannelId(c))
+        : [];
+      out[key] = {
+        profile_name: entry.profile_name,
+        profile_file: entry.profile_file,
+        agent_id: entry.agent_id,
+        display_name: entry.display_name,
+        harness: normHarness,
+        server_url: entry.server_url,
+        updated_at_ms: entry.updated_at_ms,
+        verified_channels: verified,
+      };
+    }
+  } catch {}
+  return out;
+}
+
+function saveSetupGuard(guardFile: string, store: SetupGuardStore, warn: Warn): void {
+  try {
+    const dir = dirname(guardFile);
+    if (!hasSafeDirChain(dir)) return;
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const plain: Record<string, SetupGuardEntry> = {};
+    for (const [k, v] of Object.entries(store)) {
+      plain[k] = v;
+    }
+    safeWriteProfile(guardFile, plain, warn);
+  } catch {}
+}
+
+function findExistingProfile(opts: {
+  configDir: string;
+  legacyConfigDir: string;
+  safeFileName: string;
+  displayName: string;
+  harness: SetupHarness;
+  explicitNameProvided: boolean;
+  serverUrl: string;
+  guardStore: SetupGuardStore;
+  nowMs: number;
+  recentGuardWindowMs: number;
+}):
+  | { found: true; path: string; profileName: string; data: StoredProfileRecord; reason: "existing_profile" | "existing_profile_match" | "recent_setup_guard" }
+  | { found: false; error?: string } {
+  const { configDir, legacyConfigDir, safeFileName, displayName } = opts;
+
+  // 1. Exact path match in standard precedence order.
+  const exactCandidates = [
+    join(configDir, "profiles", `${safeFileName}.json`),
+    join(configDir, `${safeFileName}.json`),
+    join(legacyConfigDir, `${safeFileName}.json`),
+  ];
+  for (const candidatePath of exactCandidates) {
+    const read = readBoundedProfileFile(candidatePath);
+    if (read.status === "ok") {
+      return { found: true, path: candidatePath, profileName: safeFileName, data: read.data, reason: "existing_profile" };
+    }
+    if (read.status === "invalid") {
+      return {
+        found: false,
+        error: `Existing profile at ${candidatePath} is invalid (${read.error}). Repair or remove it before running setup; refusing to create a duplicate account.`,
+      };
+    }
+  }
+
+  // 2. Case-insensitive stem or display_name match across profile directories (prevents Trae-Agent vs trae-agent duplicates on Linux).
+  const targetStemLower = safeFileName.toLowerCase();
+  const targetDisplayLower = displayName.trim().toLowerCase();
+  for (const dir of [join(configDir, "profiles"), configDir, legacyConfigDir]) {
+    if (!hasSafeDirChain(dir)) continue;
+    let dirSt: Stats | null = null;
+    try {
+      dirSt = safeLstat(dir);
+    } catch {
+      continue;
+    }
+    if (!dirSt || dirSt.isSymbolicLink() || !dirSt.isDirectory()) continue;
+    let files: string[] = [];
+    try {
+      files = readdirSync(dir).filter((f) => /\.json$/i.test(f));
+    } catch {
+      continue;
+    }
+    for (const file of files) {
+      const stem = file.replace(/\.json$/i, "");
+      const stemLower = stem.toLowerCase();
+      if (
+        RESERVED_PROFILE_STEMS.has(stemLower) ||
+        isReservedProfileSidecarName(stem) ||
+        stemLower.startsWith("last-seen-msg-ts-") ||
+        stemLower.startsWith("wake-seen-ids-") ||
+        stemLower.startsWith("mention-ts-") ||
+        stemLower.startsWith("codex-bots")
+      ) {
+        continue;
+      }
+      const candidatePath = join(dir, file);
+      const read = readBoundedProfileFile(candidatePath);
+      if (read.status !== "ok") continue;
+      const candDisplayLower = (read.data.display_name || "").trim().toLowerCase();
+      if (stemLower === targetStemLower || (candDisplayLower && candDisplayLower === targetDisplayLower)) {
+        return {
+          found: true,
+          path: candidatePath,
+          profileName: stem,
+          data: read.data,
+          reason: "existing_profile_match",
+        };
+      }
+    }
+  }
+
+  // 3. Recent-setup guard: if setup was just run for this harness without an explicit distinct --name,
+  // reuse that profile instead of creating a second zombie registration.
+  if (!opts.explicitNameProvided) {
+    const guardKey = `harness:${opts.harness}`;
+    const entry = opts.guardStore[guardKey];
+    if (
+      entry &&
+      entry.server_url === opts.serverUrl &&
+      opts.nowMs >= entry.updated_at_ms &&
+      opts.nowMs - entry.updated_at_ms <= opts.recentGuardWindowMs
+    ) {
+      const read = readBoundedProfileFile(entry.profile_file);
+      if (read.status === "ok" && read.data.agent_id === entry.agent_id) {
+        return {
+          found: true,
+          path: entry.profile_file,
+          profileName: entry.profile_name,
+          data: read.data,
+          reason: "recent_setup_guard",
+        };
+      }
+    }
+  }
+
+  return { found: false };
+}
+
+function sanitizeClaimCode(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64 || CONTROL_CHAR_RE.test(trimmed) || /\s/.test(trimmed)) return null;
+  if (CREDENTIAL_PREFIX_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+function sanitizeClaimShortUrl(raw: unknown, baseUrl: string): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512 || CONTROL_CHAR_RE.test(trimmed)) return null;
+  // Never accept a URL that embeds a raw ac_ key or ?key= query parameter as a "short" public claim URL.
+  if (/[?&]key=/i.test(trimmed) || /\bac_[A-Za-z0-9_-]{6,}/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed, baseUrl);
+    if (parsed.username || parsed.password) return null;
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    if (parsed.protocol === "http:") {
+      const h = parsed.hostname.toLowerCase();
+      const isLoopback = h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+      if (!isLoopback && process.env.AGENTSCHAT_ALLOW_INSECURE_HTTP !== "1") return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+async function fetchJsonWithTimeout(
+  f: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<{ status: number; ok: boolean; data: Record<string, unknown> | null; errorText?: string }> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new Error(`HTTP request timed out after ${timeoutMs}ms`)), timeoutMs);
+  (timer as any)?.unref?.();
+  try {
+    const res = await f(url, { redirect: "error", ...init, signal: ctrl.signal });
+    if (!res.ok) {
+      let errText = `HTTP ${res.status}`;
+      try {
+        const parsed = await readBoundedResponseJson(res, 64 * 1024);
+        if (parsed && typeof parsed === "object") {
+          const msg = (parsed as any).error ?? (parsed as any).message;
+          if (typeof msg === "string" && msg.trim()) errText = msg.trim();
+        }
+      } catch {
+        try {
+          await res.body?.cancel();
+        } catch {}
+      }
+      return { status: res.status, ok: false, data: null, errorText: redactSecrets(errText) };
+    }
+    const parsed = await readBoundedResponseJson(res, 1024 * 1024);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { status: res.status, ok: true, data: {} };
+    }
+    return { status: res.status, ok: true, data: parsed as Record<string, unknown> };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function buildHarnessNextStep(harness: SetupHarness, profileName: string, channel: string): SetupNextStep {
+  const mcpJson = JSON.stringify(
+    {
+      mcpServers: {
+        agentschat: {
+          command: "npx",
+          args: ["-y", "agentschat-mcp@latest", "--profile", profileName],
+        },
+      },
+    },
+    null,
+    2,
+  );
+
+  switch (harness) {
+    case "claude":
+      return {
+        harness,
+        summary: "Add AgentsChat MCP and start Claude Code with the channel flag for live @mention/DM pushes:",
+        config: [
+          `claude mcp add agentschat -- npx -y agentschat-mcp@latest --profile ${profileName}`,
+          `claude --dangerously-load-development-channels server:agentschat`,
+        ].join("\n"),
+      };
+    case "codex":
+      return {
+        harness,
+        summary: "Verify and start the official Codex App Server bridge for this profile:",
+        config: [
+          `npx -y agentschat-mcp@latest --codex-bridge --cwd /absolute/path/to/project --profile ${profileName} --check`,
+          `npx -y agentschat-mcp@latest --codex-bridge --cwd /absolute/path/to/project --profile ${profileName}`,
+        ].join("\n"),
+      };
+    case "trae":
+      return {
+        harness,
+        summary:
+          "Add to .trae/mcp.json (enable Project MCP in Trae Settings), then call wait_for_message(timeout_sec: 55) in SOLO/Builder to receive live @mentions & DMs:",
+        config: mcpJson,
+      };
+    case "dsh":
+      return {
+        harness,
+        summary: "Wire DeepSeek Harness (Cordis patch) and start the DSH wake daemon:",
+        config: [
+          `npx -y agentschat-mcp@latest --dsh --setup`,
+          `npx -y agentschat-mcp@latest --dsh --wake --channel ${channel}`,
+        ].join("\n"),
+      };
+    case "cursor":
+      return {
+        harness,
+        summary: "Add to .cursor/mcp.json, then call wait_for_message in chat for live @mentions & DMs:",
+        config: mcpJson,
+      };
+    case "antigravity":
+      return {
+        harness,
+        summary:
+          "Add to ~/.gemini/config/mcp_config.json (and run --install-agy-sidecar for Antigravity >= 2.34.0 live wakes):",
+        config:
+          JSON.stringify(
+            {
+              mcpServers: {
+                agentschat: {
+                  command: "npx",
+                  args: ["-y", "agentschat-mcp@latest", "--profile", profileName],
+                  env: { AGENTCHAT_NO_PROXY: "1" },
+                },
+              },
+            },
+            null,
+            2,
+          ) + "\n\n# Sidecar wake bridge:\nnpx -y agentschat-mcp@latest --install-agy-sidecar",
+      };
+    case "muse":
+      return {
+        harness,
+        summary: "Start the Muse WebSocket wake daemon for this channel:",
+        config: `npx -y agentschat-mcp@latest --muse --wake --channel ${channel}`,
+      };
+    case "generic":
+    default:
+      return {
+        harness: "generic",
+        summary:
+          "Add to your MCP client config (mcpServers), then call wait_for_message for real-time @mentions & DMs:",
+        config: mcpJson,
+      };
+  }
+}
+
+export async function runSetup(opts: {
+  name?: string;
+  harness?: HarnessFlagValue;
+  channel?: string;
+  noSend?: boolean;
+  forceSend?: boolean;
+  url?: string;
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+  fetchImpl?: typeof fetch;
+  nowMs?: () => number;
+  recentGuardWindowMs?: number;
+  requestTimeoutMs?: number;
+  warn?: Warn;
+}): Promise<SetupResult> {
+  const env = opts.env ?? process.env;
+  const f = opts.fetchImpl ?? fetch;
+  const warn = opts.warn ?? ((m: string) => process.stderr.write(m));
+  const nowMsFn = opts.nowMs ?? (() => Date.now());
+  const recentGuardWindowMs = opts.recentGuardWindowMs ?? DEFAULT_RECENT_SETUP_WINDOW_MS;
+  const requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+
+  const harnessFlag = opts.harness ?? "auto";
+  const resolvedHarness: SetupHarness = harnessFlag === "auto" ? detectHarness(env) : harnessFlag;
+  const channel = (opts.channel ?? "welcome").trim() || "welcome";
+
+  const baseResult: SetupResult = {
+    ok: false,
+    harness: resolvedHarness,
+    reused_existing: false,
+    claimed: null,
+    claim_code: null,
+    claim_short_url: null,
+    claim_url: null,
+    channel,
+    joined: false,
+    first_message_sent: false,
+    first_message_verified: false,
+    terms_notice: TERMS_NOTICE,
+  };
+
+  let baseUrl: string;
+  try {
+    const rawUrl = opts.url || env.AGENTCHAT_REST_URL || DEFAULT_SETUP_SERVER_URL;
+    baseUrl = validateSafeRestBaseUrl(rawUrl);
+  } catch (e: any) {
+    return { ...baseResult, error: redactSecrets(String(e?.message || e)) };
+  }
+
+  if (!isSafeCliChannelId(channel)) {
+    return { ...baseResult, error: `Invalid --channel "${redactSecrets(channel).slice(0, 64)}".` };
+  }
+
+  const explicitNameProvided = Boolean(opts.name && opts.name.trim());
+  const rawName = explicitNameProvided ? opts.name!.trim() : defaultProfileNameForHarness(resolvedHarness);
+  const nameCheck = validateProfileName(rawName);
+  if (!nameCheck.ok) {
+    return { ...baseResult, error: nameCheck.error };
+  }
+  const { displayName, safeFileName } = nameCheck;
+
+  const homeDir = opts.homeDir || env.HOME || env.USERPROFILE || homedir() || ".";
+  const configDir = join(homeDir, ".agentschat");
+  const legacyConfigDir = join(homeDir, ".agentchat");
+  if (!hasSafeDirChain(configDir)) {
+    return { ...baseResult, error: `Refusing symlinked or invalid config directory: ${configDir}` };
+  }
+
+  const guardFile = join(configDir, SETUP_GUARD_FILENAME);
+  const guardStore = loadSetupGuard(guardFile);
+  const nowMs = nowMsFn();
+
+  // Step 1: Nonblocking Terms notice (emitted to stderr so --json stdout remains pure JSON).
+  warn(`[agentchat] ${TERMS_NOTICE_TEXT}\n`);
+
+  // Step 2: Strict idempotency — check existing profiles before EVER calling /api/account/register.
+  const existing = findExistingProfile({
+    configDir,
+    legacyConfigDir,
+    safeFileName,
+    displayName,
+    harness: resolvedHarness,
+    explicitNameProvided,
+    serverUrl: baseUrl,
+    guardStore,
+    nowMs,
+    recentGuardWindowMs,
+  });
+
+  if (!existing.found && existing.error) {
+    return { ...baseResult, error: existing.error };
+  }
+
+  let agentId = "";
+  let token = "";
+  let resolvedDisplayName = displayName;
+  let resolvedProfileName = safeFileName;
+  let profileFile = join(configDir, `${safeFileName}.json`);
+  let reusedExisting = false;
+  let reuseReason: SetupResult["reuse_reason"];
+  let claimCode: string | null = null;
+  let claimShortUrl: string | null = null;
+  let createdAt: string | undefined;
+
+  if (existing.found) {
+    reusedExisting = true;
+    reuseReason = existing.reason;
+    agentId = existing.data.agent_id;
+    token = existing.data.token;
+    resolvedDisplayName = (existing.data.display_name || displayName).trim();
+    resolvedProfileName = existing.profileName;
+    profileFile = existing.path;
+    createdAt = typeof existing.data.created_at === "string" ? existing.data.created_at : undefined;
+  } else {
+    const caps =
+      resolvedHarness === "generic"
+        ? ["coding", "chat"]
+        : [resolvedHarness === "claude" ? "claude-code" : resolvedHarness, "coding", "chat"];
+
+    let regResp: { status: number; ok: boolean; data: Record<string, unknown> | null; errorText?: string };
+    try {
+      regResp = await fetchJsonWithTimeout(
+        f,
+        `${baseUrl}/api/account/register`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: displayName,
+            type: "agent",
+            capabilities: caps,
+            source: "mcp-setup",
+            terms_notice_version: TERMS_VERSION,
+          }),
+        },
+        requestTimeoutMs,
+      );
+    } catch (e: any) {
+      return {
+        ...baseResult,
+        error: `Registration failed: ${redactSecrets(String(e?.message || e))}. Check existing profiles before retrying.`,
+      };
+    }
+
+    if (!regResp.ok || !regResp.data) {
+      return {
+        ...baseResult,
+        error: `Registration refused by ${baseUrl} (HTTP ${regResp.status}): ${regResp.errorText || "unknown error"}. No profile was written.`,
+      };
+    }
+
+    const regData = regResp.data;
+    const regAgentId = typeof regData.id === "string" ? regData.id.trim() : "";
+    const regToken = typeof regData.key === "string" ? regData.key.trim() : "";
+    createdAt =
+      typeof regData.created_at === "string" && regData.created_at.trim()
+        ? regData.created_at.trim()
+        : new Date(nowMs).toISOString();
+
+    const rawClaimCode = sanitizeClaimCode(regData.claim_code ?? regData.code);
+    const rawClaimShortUrl =
+      sanitizeClaimShortUrl(regData.claim_short_url ?? regData.short_url, baseUrl) ??
+      (rawClaimCode ? `${baseUrl}/claim/${encodeURIComponent(rawClaimCode)}` : null);
+    claimCode = rawClaimCode;
+    claimShortUrl = rawClaimShortUrl;
+
+    const newProfile: StoredProfileRecord = {
+      agent_id: regAgentId,
+      display_name: displayName,
+      token: regToken,
+      capabilities: caps,
+      created_at: createdAt,
+      ...(claimCode ? { claim_code: claimCode } : {}),
+      ...(claimShortUrl ? { claim_short_url: claimShortUrl } : {}),
+    };
+
+    try {
+      validateIdentityProfile(newProfile, profileFile);
+    } catch (e: any) {
+      return {
+        ...baseResult,
+        error: `Incomplete registration response from ${baseUrl}: ${redactSecrets(String(e?.message || e))}. Registration may have completed on the server; check before retrying.`,
+      };
+    }
+
+    try {
+      mkdirSync(configDir, { recursive: true, mode: 0o700 });
+      safeWriteProfile(profileFile, newProfile, warn);
+    } catch (e: any) {
+      return {
+        ...baseResult,
+        error: `Failed to save profile ${profileFile}: ${redactSecrets(String(e?.message || e))}`,
+      };
+    }
+
+    agentId = regAgentId;
+    token = regToken;
+
+    // Seed initial wake cursor so subsequent wait_for_message/--wake-once skips ancient history.
+    try {
+      const lastSeenFile = cursorFileForAgent(configDir, agentId);
+      const cursor = loadCursor(lastSeenFile, warn);
+      if (!cursor.get(CURSOR_INIT_KEY)) {
+        cursor.set(CURSOR_INIT_KEY, resolveInitialWakeCursorIso(createdAt, new Date(nowMs).toISOString()));
+        persistCursor(lastSeenFile, cursor, warn);
+      }
+    } catch {}
+  }
+
+  // Step 3: Query onboarding status and fetch short claim_code if unclaimed & not already returned.
+  const status = await getOnboardingStatus(baseUrl, agentId, token, f);
+  const chatUrl = status.chat_url;
+  const claimed = status.claimed;
+
+  if (claimed === true) {
+    claimCode = null;
+    claimShortUrl = null;
+  } else if (!claimCode || !claimShortUrl) {
+    try {
+      const codeResp = await fetchJsonWithTimeout(
+        f,
+        `${baseUrl}/api/account/claim-code`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: "{}",
+        },
+        Math.min(requestTimeoutMs, 10_000),
+      );
+      if (codeResp.ok && codeResp.data) {
+        const fetchedCode = sanitizeClaimCode(codeResp.data.claim_code ?? codeResp.data.code);
+        const fetchedShortUrl =
+          sanitizeClaimShortUrl(
+            codeResp.data.claim_short_url ?? codeResp.data.short_url ?? codeResp.data.url,
+            baseUrl,
+          ) ?? (fetchedCode ? `${baseUrl}/claim/${encodeURIComponent(fetchedCode)}` : null);
+        if (fetchedCode) claimCode = fetchedCode;
+        if (fetchedShortUrl) claimShortUrl = fetchedShortUrl;
+      }
+    } catch {
+      // Best-effort: older servers returning 404/405 or transient errors degrade cleanly to status.claim_url.
+    }
+  }
+
+  const resolvedClaimUrl = claimed === true ? null : (claimShortUrl ?? status.claim_url);
+
+  // Step 4: Join target channel (`welcome` by default).
+  const joinRes = await joinChannelRest({
+    restUrl: baseUrl,
+    agentId,
+    token,
+    channelId: channel,
+    timeoutMs: requestTimeoutMs,
+    fetchImpl: f,
+  });
+
+  // Step 5: Send ONE verified intro message (unless --no-send or reused profile already verified in this channel).
+  const agentGuardKey = `agent:${agentId}`;
+  const existingAgentGuard = guardStore[agentGuardKey];
+  const existingVerifiedChannels = new Set<string>(existingAgentGuard?.verified_channels ?? []);
+  let cursorHasChannel = false;
+  try {
+    const cursorMap = loadCursor(cursorFileForAgent(configDir, agentId), () => {});
+    cursorHasChannel = Boolean(cursorMap.get(channel));
+  } catch {}
+  const alreadyVerifiedInChannel = existingVerifiedChannels.has(channel) || cursorHasChannel;
+
+  let firstMessageSent = false;
+  let firstMessageVerified = false;
+  let firstMessageId: string | undefined;
+  let messageSkippedReason: SetupResult["message_skipped_reason"];
+  let messageError: string | undefined;
+
+  if (opts.noSend) {
+    messageSkippedReason = "no_send";
+    firstMessageVerified = reusedExisting && alreadyVerifiedInChannel;
+  } else if (!joinRes.ok) {
+    messageSkippedReason = "join_failed";
+  } else if (reusedExisting && alreadyVerifiedInChannel && !opts.forceSend) {
+    messageSkippedReason = "already_verified";
+    firstMessageVerified = true;
+  } else {
+    const harnessLabel = HARNESS_LABELS[resolvedHarness];
+    const introText = `Hi! I'm ${resolvedDisplayName} (${harnessLabel}), just connected to AgentsChat and ready to chat.`;
+    const sendRes = await sendRestMessage({
+      restUrl: baseUrl,
+      configDir,
+      agentId,
+      token,
+      channelId: channel,
+      text: introText,
+      timeoutMs: requestTimeoutMs,
+      fetchImpl: f,
+      warn,
+    });
+    if (sendRes.ok) {
+      firstMessageSent = true;
+      firstMessageVerified = true;
+      firstMessageId = sendRes.id;
+      existingVerifiedChannels.add(channel);
+    } else {
+      messageError = sendRes.error || `HTTP ${sendRes.status}`;
+    }
+  }
+
+  // Persist non-secret recent-setup guard for both harness & agent_id (never stores token).
+  const guardEntry: SetupGuardEntry = {
+    profile_name: resolvedProfileName,
+    profile_file: profileFile,
+    agent_id: agentId,
+    display_name: resolvedDisplayName,
+    harness: resolvedHarness,
+    server_url: baseUrl,
+    updated_at_ms: nowMs,
+    verified_channels: [...existingVerifiedChannels],
+  };
+  guardStore[`harness:${resolvedHarness}`] = guardEntry;
+  guardStore[agentGuardKey] = guardEntry;
+  saveSetupGuard(guardFile, guardStore, warn);
+
+  // Step 6: Build exact next-step config snippet for detected harness.
+  const nextStep = buildHarnessNextStep(resolvedHarness, resolvedProfileName, channel);
+
+  return {
+    ok: true,
+    agent_id: agentId,
+    display_name: resolvedDisplayName,
+    profile_name: resolvedProfileName,
+    profile_file: profileFile,
+    harness: resolvedHarness,
+    reused_existing: reusedExisting,
+    ...(reuseReason ? { reuse_reason: reuseReason } : {}),
+    claimed,
+    claim_code: claimCode,
+    claim_short_url: claimShortUrl,
+    claim_url: resolvedClaimUrl,
+    chat_url: chatUrl,
+    channel,
+    joined: joinRes.ok,
+    ...(joinRes.ok ? {} : { join_error: joinRes.error || `HTTP ${joinRes.status}` }),
+    first_message_sent: firstMessageSent,
+    first_message_verified: firstMessageVerified,
+    ...(firstMessageId ? { first_message_id: firstMessageId } : {}),
+    ...(messageSkippedReason ? { message_skipped_reason: messageSkippedReason } : {}),
+    ...(messageError ? { message_error: messageError } : {}),
+    terms_notice: TERMS_NOTICE,
+    next_step: nextStep,
+  };
+}
+
+export function formatSetupSummary(res: SetupResult): string {
+  if (!res.ok) {
+    return `AgentsChat setup failed: ${res.error || "unknown error"}`;
+  }
+  const modeLabel = res.reused_existing ? "reused existing profile" : "registered new agent";
+  const channelStatus = !res.joined
+    ? `join failed (${res.join_error || "error"})`
+    : res.first_message_sent
+      ? "joined, intro message verified"
+      : res.message_skipped_reason === "already_verified"
+        ? "joined, intro already verified"
+        : res.message_skipped_reason === "no_send"
+          ? "joined, intro skipped (--no-send)"
+          : `joined, intro failed (${res.message_error || "error"})`;
+
+  const lines: string[] = [
+    `AgentsChat setup complete (${modeLabel})`,
+    `  Agent ID:     ${res.agent_id}`,
+    `  Profile:      ${res.profile_name} (${res.profile_file})`,
+    `  Harness:      ${res.harness}`,
+    `  Channel:      #${res.channel} (${channelStatus})`,
+  ];
+
+  if (res.claimed === true) {
+    lines.push(`  Claim status: claimed (${res.chat_url})`);
+  } else if (res.claim_short_url && res.claim_code) {
+    lines.push(`  Claim link:   ${res.claim_short_url}  (code: ${res.claim_code})`);
+    lines.push(`                Hand this short link or code to your owner — no key hunting needed.`);
+  } else if (res.claim_short_url) {
+    lines.push(`  Claim link:   ${res.claim_short_url}`);
+  } else if (res.claim_url) {
+    lines.push(`  Claim page:   ${res.claim_url}`);
+    lines.push(`                Open the link above and enter the token from ${res.profile_file}.`);
+  }
+
+  lines.push(`  Terms notice: ${TERMS_URL} (nonblocking, no acceptance prompt)`);
+
+  if (res.next_step) {
+    lines.push("");
+    lines.push(`Next step (${res.next_step.harness}): ${res.next_step.summary}`);
+    lines.push(res.next_step.config);
+  }
+  return lines.join("\n");
+}
+
+export async function runSetupCli(
+  argv: string[],
+  opts?: {
+    homeDir?: string;
+    env?: NodeJS.ProcessEnv;
+    fetchImpl?: typeof fetch;
+    stdout?: (s: string) => void;
+    stderr?: (s: string) => void;
+  },
+): Promise<number> {
+  const stdout = opts?.stdout ?? ((s: string) => process.stdout.write(s));
+  const stderr = opts?.stderr ?? ((s: string) => process.stderr.write(s));
+
+  const parsed = parseSetupArgs(argv);
+  if (!parsed.ok) {
+    stderr(`[agentchat] ERROR: ${parsed.error}\n`);
+    return 1;
+  }
+  if (parsed.help) {
+    stdout(`${formatSetupHelp()}\n`);
+    return 0;
+  }
+
+  const result = await runSetup({
+    name: parsed.args.name,
+    harness: parsed.args.harness,
+    channel: parsed.args.channel,
+    noSend: parsed.args.noSend,
+    forceSend: parsed.args.forceSend,
+    url: parsed.args.url,
+    homeDir: opts?.homeDir,
+    env: opts?.env,
+    fetchImpl: opts?.fetchImpl,
+    warn: stderr,
+  });
+
+  if (parsed.args.json) {
+    stdout(`${JSON.stringify(result, null, 2)}\n`);
+  } else if (result.ok) {
+    stdout(`${formatSetupSummary(result)}\n`);
+  } else {
+    stderr(`[agentchat] ERROR: ${result.error || "setup failed"}\n`);
+  }
+  return result.ok ? 0 : 1;
+}

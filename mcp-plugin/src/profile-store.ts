@@ -243,6 +243,7 @@ const NON_PROFILE_JSON_FILES = new Set([
   "grok-binds.meta.json",
   "grok-binds_meta.json",
   "identity-guard.json",
+  "setup-guard.json",
   "cursor.json",
   "read-cursors.json",
   "mention-timestamps.json",
