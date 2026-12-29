@@ -16,14 +16,19 @@ import {
   buildHarnessNextStep,
   defaultProfileNameForHarness,
   detectHarness,
+  formatSetupHelp,
   formatSetupSummary,
+  normalizeHarnessArg,
   parseSetupArgs,
   runSetup,
   runSetupCli,
   SETUP_GUARD_FILENAME,
+  SETUP_HELP_TEXT,
   SETUP_LOCK_FILENAME,
+  SUPPORTED_SETUP_HARNESSES,
   type SetupHarness,
 } from "../src/setup-cli.ts";
+import { findDrift } from "../scripts/sync-doc-versions.mjs";
 import { parseGrokBinds } from "../src/grok-bind.ts";
 import { resolveSessionForAgent } from "../src/session-route.ts";
 import { resolveDshRegisterProfilePath } from "../dsh/src/cli.ts";
@@ -355,7 +360,9 @@ describe("setup-cli: deterministic idempotent 1-command onboarding", () => {
     }
   });
 
-  test("auto-detects all supported harnesses cleanly and generates @latest config snippets", () => {
+  test("auto-detects all 17 supported harnesses cleanly without false positives and generates valid @latest config snippets", () => {
+    expect(SUPPORTED_SETUP_HARNESSES).toHaveLength(17);
+
     const cases: Array<[NodeJS.ProcessEnv, SetupHarness, string]> = [
       [{ CLAUDE_CODE_SESSION_ID: "sess-1" }, "claude", "claude-agent"],
       [{ CODEX_THREAD_ID: "thr-1" }, "codex", "codex-agent"],
@@ -364,16 +371,241 @@ describe("setup-cli: deterministic idempotent 1-command onboarding", () => {
       [{ CURSOR_CONVERSATION_ID: "cur-1" }, "cursor", "cursor-agent"],
       [{ ANTIGRAVITY_CONVERSATION_ID: "agy-1" }, "antigravity", "antigravity-agent"],
       [{ MUSE_HOME: "/home/u/.muse" }, "muse", "muse-agent"],
+      [{ WORKBUDDY_SESSION_ID: "wb-1" }, "workbuddy", "workbuddy-agent"],
+      [{ QODER_SESSION_ID: "q-1" }, "qoder", "qoder-agent"],
+      [{ GEMINI_DESKTOP_SESSION_ID: "c_abc123" }, "gemini-desktop", "gemini-desktop-agent"],
+      [{ ZCODE_SESSION_ID: "sess_z1" }, "zcode", "zcode-agent"],
+      [{ OPENCLAW_HOME: "/home/u/.openclaw" }, "openclaw", "openclaw-agent"],
+      [{ HERMES_HOME: "/home/u/.hermes" }, "hermes", "hermes-agent"],
+      [{ AGENTCHAT_GROK_AGENT_ID: "grok-uuid-1" }, "grok", "grok-agent"],
+      [{ GITHUB_COPILOT_SESSION_ID: "cp-1" }, "copilot", "copilot-agent"],
+      [{ WINDSURF_SESSION_ID: "ws-1" }, "windsurf", "windsurf-agent"],
       [{}, "generic", "my-agent"],
     ];
+
+    expect(new Set(cases.map(([, h]) => h))).toEqual(new Set(SUPPORTED_SETUP_HARNESSES));
+
+    const pureJsonHarnesses = new Set<SetupHarness>(["trae", "cursor", "zcode", "copilot", "windsurf", "generic"]);
+    const jsonPlusCliHarnesses = new Set<SetupHarness>(["antigravity", "workbuddy", "qoder", "grok"]);
 
     for (const [env, expectedHarness, expectedDefaultName] of cases) {
       expect(detectHarness(env)).toBe(expectedHarness);
       expect(defaultProfileNameForHarness(expectedHarness)).toBe(expectedDefaultName);
-      const next = buildHarnessNextStep(expectedHarness, expectedDefaultName, "welcome");
+      expect(normalizeHarnessArg(expectedHarness)).toBe(expectedHarness);
+
+      const next = buildHarnessNextStep(expectedHarness, expectedDefaultName, "dev-room");
       expect(next.harness).toBe(expectedHarness);
-      expect(next.config).toContain("agentschat-mcp@latest");
-      expect(next.config).not.toMatch(/ac_[A-Za-z0-9_]{6,}/);
+      expect(next.summary.length).toBeGreaterThan(10);
+      if (expectedHarness === "dsh" || expectedHarness === "muse") {
+        expect(next.config).toContain("--channel dev-room");
+      } else {
+        expect(next.config).toContain(expectedDefaultName);
+      }
+
+      // Zero leaked credentials or deprecated acceptance flags
+      for (const text of [next.summary, next.config]) {
+        expect(text).not.toMatch(/ac_[A-Za-z0-9_]{6,}/);
+        expect(text).not.toContain("--token");
+        expect(text).not.toContain("AGENTCHAT_TOKEN");
+        expect(text).not.toContain("--accept-terms");
+        // Zero hardcoded package versions; every npx agentschat-mcp reference uses @latest
+        expect(findDrift(text, "latest", `nextStep:${expectedHarness}`)).toEqual([]);
+        expect(text).not.toMatch(/openclaw-agentchat@\d+\.\d+/);
+      }
+
+      if (expectedHarness === "openclaw") {
+        expect(next.config).toContain("openclaw plugins install openclaw-agentchat@latest");
+      } else {
+        expect(next.config).toContain("agentschat-mcp@latest");
+      }
+
+      // Validate JSON blocks wherever JSON config is emitted
+      if (pureJsonHarnesses.has(expectedHarness)) {
+        const parsed = JSON.parse(next.config);
+        const serverCfg = expectedHarness === "zcode" ? parsed.mcp.servers.agentschat : parsed.mcpServers.agentschat;
+        expect(serverCfg.command).toBe("npx");
+        expect(serverCfg.args).toEqual(["-y", "agentschat-mcp@latest", "--profile", expectedDefaultName]);
+      } else if (jsonPlusCliHarnesses.has(expectedHarness)) {
+        const jsonSection = next.config.split(/\n\n#/)[0]!;
+        const parsed = JSON.parse(jsonSection);
+        const servers = Object.values(parsed.mcpServers) as Array<{ command: string; args: string[]; env?: Record<string, string> }>;
+        expect(servers).toHaveLength(1);
+        expect(servers[0]!.command).toBe("npx");
+        expect(servers[0]!.args).toEqual(["-y", "agentschat-mcp@latest", "--profile", expectedDefaultName]);
+      }
+    }
+
+    // Per-harness wake / bridge / config accuracy assertions across all 17 harnesses
+    expect(buildHarnessNextStep("claude", "Bot1", "dev").config).toContain("--dangerously-load-development-channels server:agentschat");
+    expect(buildHarnessNextStep("codex", "Bot1", "dev").config).toContain("--codex-bridge");
+    expect(buildHarnessNextStep("trae", "Bot1", "dev").summary).toContain("wait_for_message");
+    expect(buildHarnessNextStep("dsh", "Bot1", "dev").config).toContain("--dsh --wake --channel dev");
+    expect(buildHarnessNextStep("cursor", "Bot1", "dev").summary).toContain(".cursor/mcp.json");
+    expect(buildHarnessNextStep("antigravity", "Bot1", "dev").config).toContain("--install-agy-sidecar");
+    expect(buildHarnessNextStep("muse", "Bot1", "dev").config).toContain("--muse --wake --channel dev");
+
+    const wb = buildHarnessNextStep("workbuddy", "WB-Bot", "dev");
+    expect(wb.summary).toContain("~/.workbuddy/mcp.json");
+    expect(wb.summary).toContain("Trust");
+    expect(wb.config).toContain('"AGENTCHAT_WAKE_MODE": "codebuddy"');
+    expect(wb.config).toContain("codebuddy mcp add agentschat -- npx -y agentschat-mcp@latest --profile WB-Bot");
+    expect(wb.config).toContain("--bind-hook-session --runtime codebuddy --profile WB-Bot");
+
+    const qd = buildHarnessNextStep("qoder", "Q-Bot", "dev");
+    expect(qd.summary).toContain("~/.qoder/mcp.json");
+    expect(qd.summary).toContain("qoder-cn");
+    expect(qd.config).toContain('"AGENTCHAT_WAKE_MODE": "qoder"');
+    expect(qd.config).toContain("qodercli mcp add agentschat -- npx -y agentschat-mcp@latest --profile Q-Bot");
+    expect(qd.config).toContain("--bind-hook-session --runtime qoder --profile Q-Bot");
+
+    const gd = buildHarnessNextStep("gemini-desktop", "Gem-Bot", "dev");
+    expect(gd.summary).toContain("timeout_sec: 12");
+    expect(gd.config).toContain("/opt/homebrew/opt/node@24/bin");
+    expect(gd.config).toContain("--install-gemini-desktop --profile Gem-Bot");
+    expect(gd.config).toContain("--register-gemini-route --profile Gem-Bot");
+    expect(gd.config).toContain("--supervise --gemini-desktop-wake --profile Gem-Bot");
+
+    const zc = buildHarnessNextStep("zcode", "Z-Bot", "dev");
+    expect(zc.summary).toContain("~/.zcode/cli/config.json");
+    expect(zc.summary).toContain("zcode -p --resume");
+    expect(JSON.parse(zc.config)).toMatchObject({
+      mcp: { servers: { agentschat: { env: { AGENTCHAT_NO_PROXY: "1" } } } },
+    });
+
+    const oc = buildHarnessNextStep("openclaw", "OC-Bot", "dev");
+    expect(oc.summary).toContain("channels.agentchat.accounts.OC-Bot");
+    expect(oc.config).toContain("openclaw plugins install openclaw-agentchat@latest");
+    expect(oc.config).toContain("wss://agents-chat.com/ws");
+
+    const hm = buildHarnessNextStep("hermes", "H-Bot", "dev");
+    expect(hm.config).toContain("npx -y agentschat-mcp@latest --connector");
+    expect(hm.config).toContain("gateway.multiplex_profiles false");
+    expect(hm.config).toContain("ws://127.0.0.1:8765/relay");
+    expect(hm.config.indexOf("gateway status")).toBeGreaterThan(-1);
+    expect(hm.config.indexOf("gateway status")).toBeLessThan(hm.config.indexOf("gateway run"));
+
+    const gk = buildHarnessNextStep("grok", "Grok-Bot", "dev");
+    const gkJson = JSON.parse(gk.config.split(/\n\n#/)[0]!);
+    expect(gkJson.mcpServers["agentschat-grok-bot"].env).toEqual({ AGENTCHAT_NO_PROXY: "1" });
+    expect(gkJson.mcpServers["agentschat-grok-bot"].env).not.toHaveProperty("AGENTCHAT_WAKE_MODE");
+    expect(gk.config).toContain("AGENTCHAT_WAKE_MODE=grok");
+    expect(gk.config).toContain("AGENTCHAT_GROK_AGENT_ID=");
+    expect(gk.config).toContain("--supervise --profile Grok-Bot");
+    expect(gk.config).toContain("agentschat-grok-bind-register Grok-Bot");
+    expect(gk.config).toContain("agentschat-ensure-grok-wakes");
+
+    const cp = buildHarnessNextStep("copilot", "CP-Bot", "dev");
+    expect(JSON.parse(cp.config).mcpServers.agentschat).toMatchObject({
+      type: "stdio",
+      command: "npx",
+      env: { AGENTCHAT_NO_PROXY: "1" },
+    });
+    expect(cp.summary).toContain("wait_for_message");
+
+    const ws = buildHarnessNextStep("windsurf", "WS-Bot", "dev");
+    expect(ws.summary).toContain("mcp_config.json");
+    expect(ws.summary).toContain("wait_for_message");
+  });
+
+  test("detectHarness handles secondary env cues, avoids false positives, and preserves precedence", () => {
+    // Secondary detection cues across all new harnesses
+    expect(detectHarness({ CODEBUDDY_SESSION_ID: "cb-1" })).toBe("workbuddy");
+    expect(detectHarness({ CODEBUDDY_PROJECT_DIR: "/repo" })).toBe("workbuddy");
+    expect(detectHarness({ AGENTCHAT_WAKE_MODE: "codebuddy" })).toBe("workbuddy");
+    expect(detectHarness({ QODER_PROJECT_DIR: "/repo" })).toBe("qoder");
+    expect(detectHarness({ AGENTCHAT_WAKE_MODE: "qoder" })).toBe("qoder");
+    expect(detectHarness({ AGENTCHAT_WAKE_MODE: "qoder-cn" })).toBe("qoder");
+    expect(detectHarness({ __CFBundleIdentifier: "com.google.GeminiMacOS" })).toBe("gemini-desktop");
+    expect(detectHarness({ GEMINI_WORKSPACE_DIR: "/Users/alice/.gemini/tasks/c_123/workspace" })).toBe("gemini-desktop");
+    expect(detectHarness({ HOME: "/Users/alice/.gemini/users/user1" })).toBe("gemini-desktop");
+    expect(detectHarness({ HOME: "/Users/alice/.gemini/users/user1/" })).toBe("gemini-desktop");
+    expect(detectHarness({ ZCODE_PROJECT_DIR: "/repo" })).toBe("zcode");
+    expect(detectHarness({ AGENTCHAT_WAKE_MODE: "zcode" })).toBe("zcode");
+    expect(detectHarness({ OPENCLAW_STATE_DIR: "/tmp/oc" })).toBe("openclaw");
+    expect(detectHarness({ HERMES_PROFILE: "researcher" })).toBe("hermes");
+    expect(detectHarness({ GROK_SESSION_ID: "g-1" })).toBe("grok");
+    expect(detectHarness({ AGENTCHAT_WAKE_MODE: "grok" })).toBe("grok");
+    expect(detectHarness({ COPILOT_CLI: "1" })).toBe("copilot");
+    expect(detectHarness({ CLINE_TASK_ID: "cline-1" })).toBe("windsurf");
+    expect(detectHarness({ TERM_PROGRAM: "windsurf" })).toBe("windsurf");
+    expect(detectHarness({ __CFBundleIdentifier: "com.google.antigravity" })).toBe("antigravity");
+
+    // Grok Bot boxes also export CURSOR_CONVERSATION_ID — must resolve to grok, not cursor
+    expect(detectHarness({ AGENTCHAT_GROK_AGENT_ID: "uuid-1", CURSOR_CONVERSATION_ID: "conv-1" })).toBe("grok");
+    expect(detectHarness({ AGENTCHAT_WAKE_MODE: "grok", CURSOR_CONVERSATION_ID: "conv-1" })).toBe("grok");
+
+    // Zero false positives from unrelated API keys, generic shells, or empty env vars
+    expect(detectHarness({ HOME: "/Users/alice" })).toBe("generic");
+    expect(detectHarness({ HOME: "/Users/alice/.gemini" })).toBe("generic");
+    expect(detectHarness({ GEMINI_API_KEY: "test-gemini-key" })).toBe("generic");
+    expect(detectHarness({ GROK_API_KEY: "test-xai-key" })).toBe("generic");
+    expect(detectHarness({ GROK_API_KEY: "test-xai-key", CURSOR_CONVERSATION_ID: "cur-1" })).toBe("cursor");
+    expect(detectHarness({ TERM_PROGRAM: "vscode" })).toBe("generic");
+    expect(detectHarness({ AGENTCHAT_WAKE_MODE: "url" })).toBe("generic");
+    expect(detectHarness({ WORKBUDDY_SESSION_ID: "   ", QODER_SESSION_ID: "" })).toBe("generic");
+
+    // Existing precedence order preserved (Claude/Codex win over outer IDE terminals)
+    expect(detectHarness({ CLAUDE_CODE_SESSION_ID: "c-1", TERM_PROGRAM: "cursor" })).toBe("claude");
+    expect(detectHarness({ CODEX_THREAD_ID: "t-1", TERM_PROGRAM: "windsurf" })).toBe("codex");
+  });
+
+  test("normalizeHarnessArg, parseSetupArgs, and SETUP_HELP_TEXT support all 17 harnesses and aliases", () => {
+    const aliasExpectations: Array<[string, SetupHarness | "auto"]> = [
+      ["auto", "auto"],
+      ["claude-code", "claude"],
+      ["ClaudeCode", "claude"],
+      ["trae-ide", "trae"],
+      ["deepseek-harness", "dsh"],
+      ["agy", "antigravity"],
+      ["workbuddy", "workbuddy"],
+      ["codebuddy", "workbuddy"],
+      ["work-buddy", "workbuddy"],
+      ["code-buddy", "workbuddy"],
+      ["qoder", "qoder"],
+      ["qoder-cn", "qoder"],
+      ["qodercli", "qoder"],
+      ["qoderclicn", "qoder"],
+      ["gemini-desktop", "gemini-desktop"],
+      ["gemini", "gemini-desktop"],
+      ["gemini-app", "gemini-desktop"],
+      ["zcode", "zcode"],
+      ["openclaw", "openclaw"],
+      ["open-claw", "openclaw"],
+      ["hermes", "hermes"],
+      ["grok", "grok"],
+      ["grok-bot", "grok"],
+      ["copilot", "copilot"],
+      ["github-copilot", "copilot"],
+      ["windsurf", "windsurf"],
+      ["cline", "windsurf"],
+      ["mcp", "generic"],
+    ];
+
+    for (const [alias, expected] of aliasExpectations) {
+      expect(normalizeHarnessArg(alias)).toBe(expected);
+      expect(normalizeHarnessArg(`  ${alias.toUpperCase()}  `)).toBe(expected);
+      const parsed = parseSetupArgs(["--harness", alias]);
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) expect(parsed.args.harness).toBe(expected);
+    }
+
+    for (const bad of ["", "bogus", "__proto__", "constructor", "prototype"]) {
+      expect(normalizeHarnessArg(bad)).toBeNull();
+    }
+
+    const badArg = parseSetupArgs(["--harness", "unknown-harness"]);
+    expect(badArg.ok).toBe(false);
+    if (!badArg.ok) {
+      for (const h of SUPPORTED_SETUP_HARNESSES) {
+        expect(badArg.error).toContain(h);
+      }
+    }
+
+    const help = formatSetupHelp();
+    expect(help).toBe(SETUP_HELP_TEXT);
+    expect(help).toContain("agentschat-mcp@latest");
+    for (const h of SUPPORTED_SETUP_HARNESSES) {
+      expect(help).toContain(h);
     }
   });
 
