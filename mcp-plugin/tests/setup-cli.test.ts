@@ -19,9 +19,16 @@ import {
   formatSetupSummary,
   parseSetupArgs,
   runSetup,
+  runSetupCli,
   SETUP_GUARD_FILENAME,
+  SETUP_LOCK_FILENAME,
   type SetupHarness,
 } from "../src/setup-cli.ts";
+import { parseGrokBinds } from "../src/grok-bind.ts";
+import { resolveSessionForAgent } from "../src/session-route.ts";
+import { resolveDshRegisterProfilePath } from "../dsh/src/cli.ts";
+import { buildMcpAgentsChatArgs } from "../dsh/src/patch.ts";
+import { reservedProfileStem } from "../codex/config.ts";
 
 describe("setup-cli: deterministic idempotent 1-command onboarding", () => {
   test("fresh run registers once, saves 0600 profile, joins welcome, sends 1 verified intro, and returns short claim_code without leaking ac_ key", async () => {
@@ -609,9 +616,597 @@ describe("setup-cli: deterministic idempotent 1-command onboarding", () => {
       });
       expect(registerCount).toBe(1);
       expect(claimCodeCount).toBe(1);
+
+      // 5. P2-1: `--supervise setup --help` treats setup as one-shot (strips --supervise, exits 0 without looping)
+      const supervisedSetup = await runCli(process.execPath, ["--supervise", "setup", "--help"]);
+      expect(supervisedSetup.code).toBe(0);
+      expect(supervisedSetup.stdout).toContain("npx -y agentschat-mcp@latest setup");
     } finally {
       hub.stop(true);
       rmSync(home, { recursive: true, force: true });
     }
   }, 15000);
+
+  test("P1-1: POST /api/account/claim-code 409 ALREADY_CLAIMED marks profile claimed and clears claim URLs", async () => {
+    const home = mkdtempSync(join(tmpdir(), "setup-cli-409-claimed-"));
+    try {
+      const cfgDir = join(home, ".agentschat");
+      mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+      writeFileSync(
+        join(cfgDir, "ClaimedRaceBot.json"),
+        JSON.stringify({
+          agent_id: "claimed-race-1",
+          display_name: "ClaimedRaceBot",
+          token: "ac_claimed_race_token_999",
+        }),
+        { mode: 0o600 },
+      );
+
+      for (const payload of [
+        { code: "ALREADY_CLAIMED", error: "Account is already claimed" },
+        { claimed: true, error: "already claimed" },
+      ]) {
+        const mockFetch = (async (url: any, init: any) => {
+          const u = new URL(String(url));
+          const method = String(init?.method || "GET").toUpperCase();
+          if (u.pathname === "/api/account/onboarding") {
+            // Simulate older server or race where onboarding doesn't report claimed: true yet
+            return Response.json({ error: "not found" }, { status: 404 });
+          }
+          if (method === "POST" && u.pathname === "/api/account/claim-code") {
+            return Response.json(payload, { status: 409 });
+          }
+          if (u.pathname === "/api/channels/welcome/join") {
+            return Response.json({ ok: true, channel_id: "welcome" });
+          }
+          return Response.json({}, { status: 404 });
+        }) as any;
+
+        const res = await runSetup({
+          name: "ClaimedRaceBot",
+          noSend: true,
+          homeDir: home,
+          env: { HOME: home },
+          fetchImpl: mockFetch,
+          warn: () => {},
+        });
+        expect(res.ok).toBe(true);
+        expect(res.claimed).toBe(true);
+        expect(res.claim_code).toBeNull();
+        expect(res.claim_short_url).toBeNull();
+        expect(res.claim_url).toBeNull();
+        expect(formatSetupSummary(res)).toContain("Claim status: claimed");
+        expect(formatSetupSummary(res)).not.toContain("Claim page:");
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("P1-4: sanitizeClaimShortUrl enforces same-origin and rejects fragments (#key=...) and token query params", async () => {
+    const home = mkdtempSync(join(tmpdir(), "setup-cli-claim-url-"));
+    try {
+      const badUrls = [
+        "https://evil.example/claim/ABCD-EFGH",
+        "//evil.example/claim/ABCD-EFGH",
+        "https://agents-chat.com/claim/ABCD-EFGH#key=ac_leak_secret_123456",
+        "https://agents-chat.com/claim/ABCD-EFGH#section",
+        "https://agents-chat.com/claim/ABCD-EFGH?token=secret123",
+        "https://agents-chat.com/claim/ABCD-EFGH?foo=1&key=bar",
+      ];
+
+      for (let i = 0; i < badUrls.length; i++) {
+        const badUrl = badUrls[i]!;
+        const botName = `UrlCheckBot-${i}`;
+        const mockFetch = (async (url: any, init: any) => {
+          const u = new URL(String(url));
+          const method = String(init?.method || "GET").toUpperCase();
+          if (method === "POST" && u.pathname === "/api/account/register") {
+            return Response.json({
+              id: `url-bot-${i}`,
+              key: `ac_url_bot_secret_${i}_999999`,
+              // Deliberately omit claim_code so rejected claim_short_url cannot fall back to derived code
+              claim_short_url: badUrl,
+            });
+          }
+          if (u.pathname === "/api/account/onboarding") {
+            return Response.json({ agent_id: `url-bot-${i}`, claimed: false });
+          }
+          if (method === "POST" && u.pathname === "/api/account/claim-code") {
+            return Response.json({ claim_short_url: badUrl });
+          }
+          if (u.pathname === "/api/channels/welcome/join") {
+            return Response.json({ ok: true, channel_id: "welcome" });
+          }
+          return Response.json({}, { status: 404 });
+        }) as any;
+
+        const res = await runSetup({
+          name: botName,
+          noSend: true,
+          homeDir: home,
+          env: { HOME: home },
+          fetchImpl: mockFetch,
+          warn: () => {},
+        });
+        expect(res.ok).toBe(true);
+        expect(res.claim_short_url).toBeNull();
+        expect(res.claim_url).toBe(`https://agents-chat.com/chat/url-bot-${i}?claim=1`);
+        expect(JSON.stringify(res)).not.toContain("evil.example");
+        expect(JSON.stringify(res)).not.toContain("#key=");
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("P1-5: fails closed on status.authentication==='failed' and joined===false without clobbering setup-guard.json", async () => {
+    const home = mkdtempSync(join(tmpdir(), "setup-cli-fail-closed-"));
+    try {
+      const cfgDir = join(home, ".agentschat");
+      mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+      writeFileSync(
+        join(cfgDir, "RevokedBot.json"),
+        JSON.stringify({
+          agent_id: "revoked-bot-1",
+          display_name: "RevokedBot",
+          token: "ac_revoked_token_123456",
+        }),
+        { mode: 0o600 },
+      );
+      const sentinelGuard = {
+        "harness:trae": {
+          profile_name: "ExistingGood",
+          profile_file: join(cfgDir, "ExistingGood.json"),
+          agent_id: "good-bot-1",
+          display_name: "ExistingGood",
+          harness: "trae",
+          server_url: "https://agents-chat.com",
+          updated_at_ms: 1700000000000,
+          verified_channels: ["welcome"],
+        },
+      };
+      const guardPath = join(cfgDir, SETUP_GUARD_FILENAME);
+      writeFileSync(guardPath, JSON.stringify(sentinelGuard, null, 2), { mode: 0o600 });
+      const beforeGuard = readFileSync(guardPath, "utf8");
+
+      // Case A: 401 from /api/account/onboarding (revoked token / wrong --url)
+      let joinCalls = 0;
+      const authFailFetch = (async (url: any) => {
+        const u = new URL(String(url));
+        if (u.pathname === "/api/account/onboarding") {
+          return Response.json({ error: "unauthorized" }, { status: 401 });
+        }
+        if (u.pathname.endsWith("/join")) {
+          joinCalls++;
+          return Response.json({ ok: true });
+        }
+        return Response.json({}, { status: 404 });
+      }) as any;
+
+      const stderrLines: string[] = [];
+      const exitCode = await runSetupCli(["--name", "RevokedBot", "--url", "https://other.agents-chat.example"], {
+        homeDir: home,
+        env: { HOME: home, TRAE_SESSION_ID: "t-1" },
+        fetchImpl: authFailFetch,
+        stdout: () => {},
+        stderr: (s) => stderrLines.push(s),
+      });
+      expect(exitCode).toBe(1);
+      expect(joinCalls).toBe(0);
+      expect(stderrLines.join("")).toMatch(/Authentication failed/i);
+      expect(stderrLines.join("")).toMatch(/--url/);
+      expect(stderrLines.join("")).not.toContain("ac_revoked_token_123456");
+      expect(readFileSync(guardPath, "utf8")).toBe(beforeGuard);
+
+      // Case B: join fails -> fails closed (ok: false, joined: false), does not overwrite setup-guard.json,
+      // and retrying setup reuses the saved profile without duplicate registration!
+      let regCount = 0;
+      let allowJoin = false;
+      const joinFlakyFetch = (async (url: any, init: any) => {
+        const u = new URL(String(url));
+        const method = String(init?.method || "GET").toUpperCase();
+        if (method === "POST" && u.pathname === "/api/account/register") {
+          regCount++;
+          return Response.json({ id: `flaky-${regCount}`, key: `ac_flaky_secret_${regCount}_12345` });
+        }
+        if (u.pathname === "/api/account/onboarding") {
+          return Response.json({ agent_id: "flaky-1", claimed: true });
+        }
+        if (u.pathname === "/api/channels/welcome/join") {
+          return allowJoin
+            ? Response.json({ ok: true, channel_id: "welcome" })
+            : Response.json({ error: "channel unavailable" }, { status: 503 });
+        }
+        return Response.json({}, { status: 404 });
+      }) as any;
+
+      const failedJoin = await runSetup({
+        name: "FlakyJoinBot",
+        noSend: true,
+        homeDir: home,
+        env: { HOME: home, TRAE_SESSION_ID: "t-2" },
+        fetchImpl: joinFlakyFetch,
+        warn: () => {},
+      });
+      expect(failedJoin.ok).toBe(false);
+      expect(failedJoin.joined).toBe(false);
+      expect(failedJoin.message_skipped_reason).toBe("join_failed");
+      expect(failedJoin.error).toMatch(/reuse it without creating a duplicate account/i);
+      expect(readFileSync(guardPath, "utf8")).toBe(beforeGuard);
+      expect(regCount).toBe(1);
+
+      // Retry once join is healthy -> reuses FlakyJoinBot with ZERO extra registrations
+      allowJoin = true;
+      const recovered = await runSetup({
+        name: "FlakyJoinBot",
+        noSend: true,
+        homeDir: home,
+        env: { HOME: home, TRAE_SESSION_ID: "t-2" },
+        fetchImpl: joinFlakyFetch,
+        warn: () => {},
+      });
+      expect(recovered.ok).toBe(true);
+      expect(recovered.reused_existing).toBe(true);
+      expect(recovered.joined).toBe(true);
+      expect(regCount).toBe(1);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("P1-6: non-ASCII names get distinct deterministic hashed filenames and concurrent setup serializes via lockfile", async () => {
+    const home = mkdtempSync(join(tmpdir(), "setup-cli-unicode-lock-"));
+    try {
+      let regSeq = 0;
+      const mockFetch = (async (url: any, init: any) => {
+        const u = new URL(String(url));
+        const method = String(init?.method || "GET").toUpperCase();
+        if (method === "POST" && u.pathname === "/api/account/register") {
+          const body = JSON.parse(String(init?.body || "{}"));
+          // Slow down register to expose any lockless concurrency race
+          await new Promise((r) => setTimeout(r, 60));
+          regSeq++;
+          return Response.json({
+            id: `u-bot-${regSeq}`,
+            key: `ac_unicode_secret_${regSeq}_abcdef`,
+            display_name: body.name,
+            claim_code: `CODE000${regSeq}`,
+          });
+        }
+        if (u.pathname === "/api/account/onboarding") {
+          const auth = String(init?.headers?.Authorization || "");
+          const match = auth.match(/ac_unicode_secret_(\d+)_/);
+          return Response.json({ agent_id: `u-bot-${match?.[1] || "1"}`, claimed: true });
+        }
+        if (u.pathname === "/api/channels/welcome/join") {
+          return Response.json({ ok: true, channel_id: "welcome" });
+        }
+        return Response.json({}, { status: 404 });
+      }) as any;
+
+      // Distinct Chinese names MUST NOT collide onto ____.json
+      const zh1 = await runSetup({
+        name: "豆包助手",
+        noSend: true,
+        homeDir: home,
+        env: { HOME: home },
+        fetchImpl: mockFetch,
+        warn: () => {},
+      });
+      const zh2 = await runSetup({
+        name: "超级助手",
+        noSend: true,
+        homeDir: home,
+        env: { HOME: home },
+        fetchImpl: mockFetch,
+        warn: () => {},
+      });
+      expect(zh1.ok).toBe(true);
+      expect(zh2.ok).toBe(true);
+      expect(zh1.profile_name).toMatch(/^agent-[0-9a-f]{8}$/);
+      expect(zh2.profile_name).toMatch(/^agent-[0-9a-f]{8}$/);
+      expect(zh1.profile_name).not.toBe(zh2.profile_name);
+      expect(zh1.profile_file).not.toBe(zh2.profile_file);
+      expect(zh1.agent_id).not.toBe(zh2.agent_id);
+
+      // Re-running first Chinese name reuses its exact hashed profile (0 new register)
+      const beforeRetryReg = regSeq;
+      const zh1Again = await runSetup({
+        name: "豆包助手",
+        noSend: true,
+        homeDir: home,
+        env: { HOME: home },
+        fetchImpl: mockFetch,
+        warn: () => {},
+      });
+      expect(zh1Again.ok).toBe(true);
+      expect(zh1Again.reused_existing).toBe(true);
+      expect(zh1Again.agent_id).toBe(zh1.agent_id);
+      expect(regSeq).toBe(beforeRetryReg);
+
+      // Distinct lossy ASCII names ("My Bot" vs "My!Bot") get distinct hashed stems
+      const sp1 = await runSetup({
+        name: "My Bot",
+        noSend: true,
+        homeDir: home,
+        env: { HOME: home },
+        fetchImpl: mockFetch,
+        warn: () => {},
+      });
+      const sp2 = await runSetup({
+        name: "My!Bot",
+        noSend: true,
+        homeDir: home,
+        env: { HOME: home },
+        fetchImpl: mockFetch,
+        warn: () => {},
+      });
+      expect(sp1.ok).toBe(true);
+      expect(sp2.ok).toBe(true);
+      expect(sp1.profile_name).toMatch(/^My_Bot-[0-9a-f]{8}$/);
+      expect(sp2.profile_name).toMatch(/^My_Bot-[0-9a-f]{8}$/);
+      expect(sp1.profile_name).not.toBe(sp2.profile_name);
+
+      // Parallel `setup --name RaceBot` runs serialize via `.setup.lock` -> strictly 1 registration!
+      const beforeRaceReg = regSeq;
+      const [raceA, raceB] = await Promise.all([
+        runSetup({
+          name: "RaceBot",
+          noSend: true,
+          homeDir: home,
+          env: { HOME: home },
+          fetchImpl: mockFetch,
+          warn: () => {},
+        }),
+        runSetup({
+          name: "RaceBot",
+          noSend: true,
+          homeDir: home,
+          env: { HOME: home },
+          fetchImpl: mockFetch,
+          warn: () => {},
+        }),
+      ]);
+      expect(raceA.ok).toBe(true);
+      expect(raceB.ok).toBe(true);
+      expect(regSeq - beforeRaceReg).toBe(1);
+      expect(raceA.agent_id).toBe(raceB.agent_id);
+      expect([raceA.reused_existing, raceB.reused_existing].sort()).toEqual([false, true]);
+      expect(existsSync(join(home, ".agentschat", SETUP_LOCK_FILENAME))).toBe(false);
+
+      // Stale lockfile from a dead PID is recovered automatically and cleaned in finally
+      const lockPath = join(home, ".agentschat", SETUP_LOCK_FILENAME);
+      writeFileSync(
+        lockPath,
+        JSON.stringify({ pid: 99999999, nonce: "dead-nonce", created_at_ms: Date.now() }),
+        { mode: 0o600 },
+      );
+      const afterStale = await runSetup({
+        name: "RaceBot",
+        noSend: true,
+        homeDir: home,
+        env: { HOME: home },
+        fetchImpl: mockFetch,
+        warn: () => {},
+      });
+      expect(afterStale.ok).toBe(true);
+      expect(afterStale.reused_existing).toBe(true);
+      expect(existsSync(lockPath)).toBe(false);
+
+      // Symlinked lockfile fails closed
+      const symTarget = join(home, "lock-victim.txt");
+      writeFileSync(symTarget, "keep");
+      symlinkSync(symTarget, lockPath);
+      const symLockRes = await runSetup({
+        name: "RaceBot",
+        noSend: true,
+        homeDir: home,
+        env: { HOME: home },
+        fetchImpl: mockFetch,
+        warn: () => {},
+      });
+      expect(symLockRes.ok).toBe(false);
+      expect(symLockRes.error).toMatch(/symlink/i);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("P2-2 & P2-4: sidecar prefix rejection, non-string display_name guard, Tier-2 corrupt fail-closed, guard path containment, generic cwd scoping, and sibling reserved sets", async () => {
+    const home = mkdtempSync(join(tmpdir(), "setup-cli-p2-"));
+    try {
+      const cfgDir = join(home, ".agentschat");
+      mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+
+      let fetchCalls = 0;
+      const neverFetch = (async () => {
+        fetchCalls++;
+        return Response.json({});
+      }) as any;
+
+      // 1. Reject internal sidecar prefixes
+      for (const badPrefix of [
+        "last-seen-msg-ts-bot1",
+        "wake-seen-ids-bot1",
+        "mention-ts-bot1",
+        "codex-bots",
+        "codex-bots-prod",
+      ]) {
+        const r = await runSetup({
+          name: badPrefix,
+          homeDir: home,
+          env: { HOME: home },
+          fetchImpl: neverFetch,
+          warn: () => {},
+        });
+        expect(r.ok).toBe(false);
+      }
+
+      // 2. Tier 2 case-insensitive scan fails closed when case-variant file is invalid
+      writeFileSync(join(cfgDir, "CaseBroken.json"), "{ not valid json", { mode: 0o600 });
+      const tier2Broken = await runSetup({
+        name: "casebroken",
+        homeDir: home,
+        env: { HOME: home },
+        fetchImpl: neverFetch,
+        warn: () => {},
+      });
+      expect(tier2Broken.ok).toBe(false);
+      expect(tier2Broken.error).toMatch(/refusing to create a duplicate account/i);
+      expect(fetchCalls).toBe(0);
+
+      // 3. Guard non-string display_name on existing profile
+      writeFileSync(
+        join(cfgDir, "NumericNameBot.json"),
+        JSON.stringify({
+          agent_id: "num-name-1",
+          display_name: 12345,
+          token: "ac_numeric_display_token_777",
+        }),
+        { mode: 0o600 },
+      );
+      let regCalls = 0;
+      const okFetch = (async (url: any, init: any) => {
+        const u = new URL(String(url));
+        const method = String(init?.method || "GET").toUpperCase();
+        if (method === "POST" && u.pathname === "/api/account/register") {
+          regCalls++;
+          return Response.json({ id: `gen-${regCalls}`, key: `ac_gen_secret_${regCalls}_123456` });
+        }
+        if (u.pathname === "/api/account/onboarding") {
+          const auth = String(init?.headers?.Authorization || "");
+          if (auth.includes("ac_numeric_display_token_777")) {
+            return Response.json({ agent_id: "num-name-1", claimed: true });
+          }
+          const m = auth.match(/ac_gen_secret_(\d+)_/);
+          return Response.json({ agent_id: `gen-${m?.[1] || "1"}`, claimed: true });
+        }
+        if (u.pathname === "/api/channels/welcome/join") {
+          return Response.json({ ok: true, channel_id: "welcome" });
+        }
+        return Response.json({}, { status: 404 });
+      }) as any;
+
+      const numRes = await runSetup({
+        name: "NumericNameBot",
+        noSend: true,
+        homeDir: home,
+        env: { HOME: home },
+        fetchImpl: okFetch,
+        warn: () => {},
+      });
+      expect(numRes.ok).toBe(true);
+      expect(numRes.reused_existing).toBe(true);
+      expect(numRes.display_name).toBe("NumericNameBot");
+
+      // 4. Generic harness guard is scoped by cwd hash, and out-of-bounds entry.profile_file is rejected
+      const t0 = Date.parse("2026-12-29T13:00:00.000Z");
+      const dirA = join(home, "workspace-a");
+      const dirB = join(home, "workspace-b");
+      mkdirSync(dirA, { recursive: true });
+      mkdirSync(dirB, { recursive: true });
+
+      const genA1 = await runSetup({
+        name: "WorkspaceABot",
+        harness: "generic",
+        cwd: dirA,
+        noSend: true,
+        homeDir: home,
+        env: { HOME: home },
+        fetchImpl: okFetch,
+        nowMs: () => t0,
+        warn: () => {},
+      });
+      expect(genA1.ok).toBe(true);
+      expect(regCalls).toBe(1);
+
+      // Same cwd (dirA), unnamed -> reuses WorkspaceABot via recent_setup_guard
+      const genA2 = await runSetup({
+        harness: "generic",
+        cwd: dirA,
+        noSend: true,
+        homeDir: home,
+        env: { HOME: home },
+        fetchImpl: okFetch,
+        nowMs: () => t0 + 10_000,
+        warn: () => {},
+      });
+      expect(genA2.ok).toBe(true);
+      expect(genA2.reused_existing).toBe(true);
+      expect(genA2.reuse_reason).toBe("recent_setup_guard");
+      expect(genA2.agent_id).toBe(genA1.agent_id);
+      expect(regCalls).toBe(1);
+
+      // Different cwd (dirB), unnamed -> does NOT share dirA's generic bot!
+      const genB = await runSetup({
+        harness: "generic",
+        cwd: dirB,
+        noSend: true,
+        homeDir: home,
+        env: { HOME: home },
+        fetchImpl: okFetch,
+        nowMs: () => t0 + 15_000,
+        warn: () => {},
+      });
+      expect(genB.ok).toBe(true);
+      expect(genB.reused_existing).toBe(false);
+      expect(genB.agent_id).not.toBe(genA1.agent_id);
+      expect(regCalls).toBe(2);
+
+      // Tampered setup-guard.json pointing outside configDir/legacyConfigDir must be ignored
+      const outsideProfile = join(home, "outside-attacker.json");
+      writeFileSync(
+        outsideProfile,
+        JSON.stringify({ agent_id: "evil-1", display_name: "Evil", token: "ac_evil_outside_123456" }),
+        { mode: 0o600 },
+      );
+      const guardFile = join(cfgDir, SETUP_GUARD_FILENAME);
+      writeFileSync(
+        guardFile,
+        JSON.stringify({
+          "harness:cursor": {
+            profile_name: "outside-attacker",
+            profile_file: outsideProfile,
+            agent_id: "evil-1",
+            display_name: "Evil",
+            harness: "cursor",
+            server_url: "https://agents-chat.com",
+            updated_at_ms: t0,
+            verified_channels: [],
+          },
+        }),
+        { mode: 0o600 },
+      );
+      const cursorRes = await runSetup({
+        harness: "cursor",
+        noSend: true,
+        homeDir: home,
+        env: { HOME: home },
+        fetchImpl: okFetch,
+        nowMs: () => t0 + 5_000,
+        warn: () => {},
+      });
+      expect(cursorRes.ok).toBe(true);
+      expect(cursorRes.reused_existing).toBe(false);
+      expect(cursorRes.agent_id).not.toBe("evil-1");
+
+      // 5. P2-4: "setup-guard" rejected across sibling reserved profile sets
+      expect(parseGrokBinds({ "conv-1": "setup-guard", "conv-2": "ValidBot" })).toEqual({ "conv-2": "ValidBot" });
+      expect(() => resolveDshRegisterProfilePath("setup-guard", cfgDir)).toThrow(/reserved/i);
+      expect(() => buildMcpAgentsChatArgs({ agentsChatProfile: "setup-guard" })).toThrow(/reserved/i);
+      expect(reservedProfileStem("setup-guard")).toBe(true);
+
+      // session-route ignores setup-guard in session-binds.json
+      writeFileSync(join(cfgDir, "session-binds.json"), JSON.stringify({ "sess-1": "setup-guard" }), { mode: 0o600 });
+      writeFileSync(
+        join(cfgDir, "setup-guard.json"),
+        JSON.stringify({ agent_id: "should-not-route", token: "ac_fake_123456" }),
+        { mode: 0o600 },
+      );
+      expect(resolveSessionForAgent("should-not-route", { configDir: cfgDir })).toBeUndefined();
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 });

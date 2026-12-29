@@ -36,6 +36,7 @@ const RESERVED_ROUTE_SIDECARS = new Set([
   "grok-binds_meta",
   "grok-binds-meta",
   "identity-guard",
+  "setup-guard",
   "cursor",
   "read-cursors",
   "mention-timestamps",

@@ -15,9 +15,19 @@
  *  6. Prints the exact next-step config snippet for the detected harness referencing
  *     `agentschat-mcp@latest`.
  */
-import { lstatSync, mkdirSync, readdirSync, readFileSync, type Stats } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  unlinkSync,
+  writeFileSync,
+  type Stats,
+} from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { resolveInitialWakeCursorIso } from "./cold-start-backfill.ts";
 import { validateIdentityProfile } from "./identity.ts";
 import { getOnboardingStatus } from "./onboarding-status.ts";
@@ -33,7 +43,7 @@ import {
   sendRestMessage,
   validateSafeRestBaseUrl,
 } from "./rest-cli.ts";
-import { isReservedProfileSidecarName } from "./session-bind.ts";
+import { isPidAlive, isReservedProfileSidecarName } from "./session-bind.ts";
 import { TERMS_NOTICE, TERMS_NOTICE_TEXT, TERMS_URL, TERMS_VERSION } from "./terms.ts";
 
 export type SetupHarness =
@@ -92,13 +102,22 @@ export interface SetupResult {
 }
 
 export const SETUP_GUARD_FILENAME = "setup-guard.json";
+export const SETUP_LOCK_FILENAME = ".setup.lock";
 export const DEFAULT_SETUP_SERVER_URL = "https://agents-chat.com";
 export const DEFAULT_RECENT_SETUP_WINDOW_MS = 10 * 60 * 1000;
 const DEFAULT_HTTP_TIMEOUT_MS = 15_000;
+const DEFAULT_STALE_LOCK_MS = 120_000;
+const MAX_LOCK_BYTES = 4 * 1024;
 const MAX_PROFILE_BYTES = 64 * 1024;
 const MAX_NAME_LEN = 64;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 const WINDOWS_DEVICE_STEM_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+const INTERNAL_SIDECAR_PREFIXES = [
+  "last-seen-msg-ts-",
+  "wake-seen-ids-",
+  "mention-ts-",
+  "codex-bots",
+];
 const RESERVED_PROFILE_STEMS = new Set([
   "__proto__",
   "constructor",
@@ -312,6 +331,11 @@ Options:
   -h, --help             Show this help`;
 }
 
+function hasInternalSidecarPrefix(name: string): boolean {
+  const lower = name.toLowerCase();
+  return INTERNAL_SIDECAR_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
 function validateProfileName(raw: string): { ok: true; displayName: string; safeFileName: string } | { ok: false; error: string } {
   const trimmed = raw.trim();
   if (
@@ -330,21 +354,49 @@ function validateProfileName(raw: string): { ok: true; displayName: string; safe
     };
   }
   const stem = trimmed.replace(/\.json$/i, "");
-  const safeFileName = stem.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const rawSafe = stem.replace(/[^a-zA-Z0-9_-]/g, "_");
   const lowerStem = stem.toLowerCase();
-  const lowerSafe = safeFileName.toLowerCase();
+  const lowerRawSafe = rawSafe.toLowerCase();
   if (
-    !safeFileName ||
+    !stem ||
+    !rawSafe ||
     RESERVED_PROFILE_STEMS.has(lowerStem) ||
-    RESERVED_PROFILE_STEMS.has(lowerSafe) ||
+    RESERVED_PROFILE_STEMS.has(lowerRawSafe) ||
     WINDOWS_DEVICE_STEM_RE.test(stem) ||
-    WINDOWS_DEVICE_STEM_RE.test(safeFileName) ||
+    WINDOWS_DEVICE_STEM_RE.test(rawSafe) ||
     isReservedProfileSidecarName(stem) ||
-    isReservedProfileSidecarName(safeFileName)
+    isReservedProfileSidecarName(rawSafe) ||
+    hasInternalSidecarPrefix(stem) ||
+    hasInternalSidecarPrefix(rawSafe)
   ) {
     return {
       ok: false,
-      error: `Invalid --name "${trimmed}": collides with a reserved filename. Choose a descriptive name such as "${safeFileName || "my"}-agent".`,
+      error: `Invalid --name "${trimmed}": collides with a reserved filename. Choose a descriptive name such as "${rawSafe || "my"}-agent".`,
+    };
+  }
+
+  let safeFileName: string;
+  const hasAlnum = /[a-zA-Z0-9]/.test(rawSafe);
+  if (!hasAlnum) {
+    const hash = createHash("sha256").update(trimmed).digest("hex").slice(0, 8);
+    safeFileName = `agent-${hash}`;
+  } else if (rawSafe !== stem) {
+    const hash = createHash("sha256").update(trimmed).digest("hex").slice(0, 8);
+    const compact = rawSafe.replace(/_+/g, "_").replace(/^_+|_+$/g, "").slice(0, 55);
+    safeFileName = compact && /[a-zA-Z0-9]/.test(compact) ? `${compact}-${hash}` : `agent-${hash}`;
+  } else {
+    safeFileName = rawSafe;
+  }
+
+  if (
+    RESERVED_PROFILE_STEMS.has(safeFileName.toLowerCase()) ||
+    WINDOWS_DEVICE_STEM_RE.test(safeFileName) ||
+    isReservedProfileSidecarName(safeFileName) ||
+    hasInternalSidecarPrefix(safeFileName)
+  ) {
+    return {
+      ok: false,
+      error: `Invalid --name "${trimmed}": collides with a reserved filename. Choose a descriptive name such as "my-agent".`,
     };
   }
   return { ok: true, displayName: trimmed, safeFileName };
@@ -477,12 +529,176 @@ function saveSetupGuard(guardFile: string, store: SetupGuardStore, warn: Warn): 
   } catch {}
 }
 
+function isPathInsideDir(filePath: string, allowedDir: string): boolean {
+  if (!filePath || CONTROL_CHAR_RE.test(filePath) || !isAbsolute(filePath)) return false;
+  if (!hasSafeDirChain(dirname(filePath)) || !hasSafeDirChain(allowedDir)) return false;
+  const resolvedFile = resolve(filePath);
+  const resolvedDir = resolve(allowedDir);
+  const rel = relative(resolvedDir, resolvedFile);
+  if (
+    !rel ||
+    rel === ".." ||
+    rel.startsWith(`..${sep}`) ||
+    rel.startsWith("../") ||
+    rel.startsWith("..\\") ||
+    isAbsolute(rel)
+  ) {
+    return false;
+  }
+  try {
+    const realDir = realpathSync(resolvedDir);
+    const realParent = realpathSync(dirname(resolvedFile));
+    const realRel = relative(realDir, realParent);
+    if (
+      realRel === ".." ||
+      realRel.startsWith(`..${sep}`) ||
+      realRel.startsWith("../") ||
+      realRel.startsWith("..\\") ||
+      isAbsolute(realRel)
+    ) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function isProfilePathInsideAllowedDirs(filePath: string, allowedDirs: string[]): boolean {
+  return allowedDirs.some((dir) => isPathInsideDir(filePath, dir));
+}
+
+function harnessGuardKey(harness: SetupHarness, cwd: string): string {
+  if (harness !== "generic") return `harness:${harness}`;
+  const normCwd = resolve(cwd || ".");
+  const cwdHash = createHash("sha256").update(normCwd).digest("hex").slice(0, 12);
+  return `harness:generic:${cwdHash}`;
+}
+
+async function acquireSetupLock(
+  configDir: string,
+  opts: { waitTimeoutMs: number; staleLockMs: number },
+): Promise<{ ok: true; release: () => void } | { ok: false; error: string }> {
+  if (!hasSafeDirChain(configDir)) {
+    return { ok: false, error: `Refusing symlinked or invalid config directory: ${configDir}` };
+  }
+  try {
+    mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  } catch (e: any) {
+    return { ok: false, error: `Failed to create config directory ${configDir}: ${redactSecrets(String(e?.message || e))}` };
+  }
+  const lockFile = join(configDir, SETUP_LOCK_FILENAME);
+  const nonce = randomBytes(8).toString("hex");
+  const deadline = Date.now() + Math.max(50, opts.waitTimeoutMs);
+
+  const release = () => {
+    try {
+      if (!hasSafeDirChain(configDir)) return;
+      const st = safeLstat(lockFile);
+      if (!st || st.isSymbolicLink() || !st.isFile() || st.size > MAX_LOCK_BYTES) return;
+      const parsed = JSON.parse(readFileSync(lockFile, "utf8"));
+      if (!parsed || typeof parsed !== "object" || parsed.nonce !== nonce || parsed.pid !== process.pid) return;
+      const verify = safeLstat(lockFile);
+      if (!verify || verify.isSymbolicLink() || !verify.isFile() || verify.dev !== st.dev || verify.ino !== st.ino) return;
+      unlinkSync(lockFile);
+    } catch {}
+  };
+
+  while (true) {
+    try {
+      writeFileSync(
+        lockFile,
+        JSON.stringify({ pid: process.pid, nonce, created_at_ms: Date.now() }),
+        { mode: 0o600, flag: "wx" },
+      );
+      return { ok: true, release };
+    } catch (e: any) {
+      if (e?.code !== "EEXIST") {
+        return {
+          ok: false,
+          error: `Failed to acquire setup lock ${lockFile}: ${redactSecrets(String(e?.message || e))}`,
+        };
+      }
+    }
+
+    let st: Stats | null;
+    try {
+      st = safeLstat(lockFile);
+    } catch (e: any) {
+      return {
+        ok: false,
+        error: `Cannot inspect setup lock ${lockFile}: ${redactSecrets(String(e?.message || e))}`,
+      };
+    }
+    if (!st) continue;
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return {
+        ok: false,
+        error: `Refusing symlink or non-regular setup lockfile at ${lockFile}. Remove it and retry.`,
+      };
+    }
+
+    let holderPid: number | null = null;
+    let isStale = false;
+    const nowWall = Date.now();
+    if (st.size <= MAX_LOCK_BYTES) {
+      try {
+        const parsed = JSON.parse(readFileSync(lockFile, "utf8"));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          if (typeof parsed.pid === "number" && Number.isSafeInteger(parsed.pid) && parsed.pid > 0) {
+            holderPid = parsed.pid;
+            if (!isPidAlive(holderPid)) {
+              isStale = true;
+            } else if (
+              typeof parsed.created_at_ms === "number" &&
+              Number.isFinite(parsed.created_at_ms) &&
+              nowWall - parsed.created_at_ms >= opts.staleLockMs
+            ) {
+              isStale = true;
+            }
+          } else if (nowWall - st.mtimeMs >= Math.min(2_000, opts.staleLockMs)) {
+            isStale = true;
+          }
+        } else if (nowWall - st.mtimeMs >= Math.min(2_000, opts.staleLockMs)) {
+          isStale = true;
+        }
+      } catch {
+        if (nowWall - st.mtimeMs >= Math.min(2_000, opts.staleLockMs)) {
+          isStale = true;
+        }
+      }
+    } else if (nowWall - st.mtimeMs >= Math.min(2_000, opts.staleLockMs)) {
+      isStale = true;
+    }
+
+    if (isStale) {
+      try {
+        const verify = safeLstat(lockFile);
+        if (verify && !verify.isSymbolicLink() && verify.isFile() && verify.dev === st.dev && verify.ino === st.ino) {
+          unlinkSync(lockFile);
+        }
+      } catch {}
+      continue;
+    }
+
+    if (Date.now() >= deadline) {
+      return {
+        ok: false,
+        error: `Timed out waiting for concurrent setup lock at ${lockFile}${holderPid ? ` (held by pid ${holderPid})` : ""}. Wait for the other setup run to finish and retry.`,
+      };
+    }
+
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
 function findExistingProfile(opts: {
   configDir: string;
   legacyConfigDir: string;
   safeFileName: string;
   displayName: string;
   harness: SetupHarness;
+  cwd: string;
   explicitNameProvided: boolean;
   serverUrl: string;
   guardStore: SetupGuardStore;
@@ -536,17 +752,24 @@ function findExistingProfile(opts: {
       if (
         RESERVED_PROFILE_STEMS.has(stemLower) ||
         isReservedProfileSidecarName(stem) ||
-        stemLower.startsWith("last-seen-msg-ts-") ||
-        stemLower.startsWith("wake-seen-ids-") ||
-        stemLower.startsWith("mention-ts-") ||
-        stemLower.startsWith("codex-bots")
+        hasInternalSidecarPrefix(stem)
       ) {
         continue;
       }
       const candidatePath = join(dir, file);
       const read = readBoundedProfileFile(candidatePath);
+      if (read.status === "invalid") {
+        if (stemLower === targetStemLower) {
+          return {
+            found: false,
+            error: `Existing profile at ${candidatePath} is invalid (${read.error}). Repair or remove it before running setup; refusing to create a duplicate account.`,
+          };
+        }
+        continue;
+      }
       if (read.status !== "ok") continue;
-      const candDisplayLower = (read.data.display_name || "").trim().toLowerCase();
+      const candDisplayLower =
+        typeof read.data.display_name === "string" ? read.data.display_name.trim().toLowerCase() : "";
       if (stemLower === targetStemLower || (candDisplayLower && candDisplayLower === targetDisplayLower)) {
         return {
           found: true,
@@ -562,13 +785,14 @@ function findExistingProfile(opts: {
   // 3. Recent-setup guard: if setup was just run for this harness without an explicit distinct --name,
   // reuse that profile instead of creating a second zombie registration.
   if (!opts.explicitNameProvided) {
-    const guardKey = `harness:${opts.harness}`;
+    const guardKey = harnessGuardKey(opts.harness, opts.cwd);
     const entry = opts.guardStore[guardKey];
     if (
       entry &&
       entry.server_url === opts.serverUrl &&
       opts.nowMs >= entry.updated_at_ms &&
-      opts.nowMs - entry.updated_at_ms <= opts.recentGuardWindowMs
+      opts.nowMs - entry.updated_at_ms <= opts.recentGuardWindowMs &&
+      isProfilePathInsideAllowedDirs(entry.profile_file, [configDir, legacyConfigDir])
     ) {
       const read = readBoundedProfileFile(entry.profile_file);
       if (read.status === "ok" && read.data.agent_id === entry.agent_id) {
@@ -598,16 +822,30 @@ function sanitizeClaimShortUrl(raw: unknown, baseUrl: string): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 512 || CONTROL_CHAR_RE.test(trimmed)) return null;
-  // Never accept a URL that embeds a raw ac_ key or ?key= query parameter as a "short" public claim URL.
-  if (/[?&]key=/i.test(trimmed) || /\bac_[A-Za-z0-9_-]{6,}/.test(trimmed)) return null;
+  // Never accept URLs with fragments (#...) or secret-bearing key/token query parameters or raw ac_ keys.
+  if (
+    trimmed.includes("#") ||
+    /[?&#](?:key|token|access_token|secret|auth)=/i.test(trimmed) ||
+    /\bac_[A-Za-z0-9_-]{6,}/.test(trimmed)
+  ) {
+    return null;
+  }
   try {
+    const expectedOrigin = new URL(baseUrl).origin;
     const parsed = new URL(trimmed, baseUrl);
     if (parsed.username || parsed.password) return null;
+    if (parsed.hash) return null;
+    if (parsed.origin !== expectedOrigin) return null;
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
     if (parsed.protocol === "http:") {
       const h = parsed.hostname.toLowerCase();
       const isLoopback = h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
       if (!isLoopback && process.env.AGENTSCHAT_ALLOW_INSECURE_HTTP !== "1") return null;
+    }
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (/^(?:key|token|access_token|secret|auth)$/i.test(k) || /\bac_[A-Za-z0-9_-]{6,}/.test(v)) {
+        return null;
+      }
     }
     return parsed.toString();
   } catch {
@@ -628,9 +866,11 @@ async function fetchJsonWithTimeout(
     const res = await f(url, { redirect: "error", ...init, signal: ctrl.signal });
     if (!res.ok) {
       let errText = `HTTP ${res.status}`;
+      let errData: Record<string, unknown> | null = null;
       try {
         const parsed = await readBoundedResponseJson(res, 64 * 1024);
-        if (parsed && typeof parsed === "object") {
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          errData = parsed as Record<string, unknown>;
           const msg = (parsed as any).error ?? (parsed as any).message;
           if (typeof msg === "string" && msg.trim()) errText = msg.trim();
         }
@@ -639,7 +879,7 @@ async function fetchJsonWithTimeout(
           await res.body?.cancel();
         } catch {}
       }
-      return { status: res.status, ok: false, data: null, errorText: redactSecrets(errText) };
+      return { status: res.status, ok: false, data: errData, errorText: redactSecrets(errText) };
     }
     const parsed = await readBoundedResponseJson(res, 1024 * 1024);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -751,11 +991,14 @@ export async function runSetup(opts: {
   forceSend?: boolean;
   url?: string;
   homeDir?: string;
+  cwd?: string;
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
   nowMs?: () => number;
   recentGuardWindowMs?: number;
   requestTimeoutMs?: number;
+  lockWaitTimeoutMs?: number;
+  staleLockMs?: number;
   warn?: Warn;
 }): Promise<SetupResult> {
   const env = opts.env ?? process.env;
@@ -764,6 +1007,9 @@ export async function runSetup(opts: {
   const nowMsFn = opts.nowMs ?? (() => Date.now());
   const recentGuardWindowMs = opts.recentGuardWindowMs ?? DEFAULT_RECENT_SETUP_WINDOW_MS;
   const requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+  const lockWaitTimeoutMs = opts.lockWaitTimeoutMs ?? Math.max(requestTimeoutMs + 5_000, 20_000);
+  const staleLockMs = opts.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
+  const cwd = opts.cwd ?? process.cwd();
 
   const harnessFlag = opts.harness ?? "auto";
   const resolvedHarness: SetupHarness = harnessFlag === "auto" ? detectHarness(env) : harnessFlag;
@@ -812,30 +1058,13 @@ export async function runSetup(opts: {
   }
 
   const guardFile = join(configDir, SETUP_GUARD_FILENAME);
-  const guardStore = loadSetupGuard(guardFile);
   const nowMs = nowMsFn();
 
   // Step 1: Nonblocking Terms notice (emitted to stderr so --json stdout remains pure JSON).
   warn(`[agentchat] ${TERMS_NOTICE_TEXT}\n`);
 
-  // Step 2: Strict idempotency — check existing profiles before EVER calling /api/account/register.
-  const existing = findExistingProfile({
-    configDir,
-    legacyConfigDir,
-    safeFileName,
-    displayName,
-    harness: resolvedHarness,
-    explicitNameProvided,
-    serverUrl: baseUrl,
-    guardStore,
-    nowMs,
-    recentGuardWindowMs,
-  });
-
-  if (!existing.found && existing.error) {
-    return { ...baseResult, error: existing.error };
-  }
-
+  // Step 2: Strict idempotency under an exclusive lockfile so concurrent setup runs
+  // never race into duplicate registrations or collide on profile writes.
   let agentId = "";
   let token = "";
   let resolvedDisplayName = displayName;
@@ -846,116 +1075,168 @@ export async function runSetup(opts: {
   let claimCode: string | null = null;
   let claimShortUrl: string | null = null;
   let createdAt: string | undefined;
+  let guardStore: SetupGuardStore = Object.create(null);
 
-  if (existing.found) {
-    reusedExisting = true;
-    reuseReason = existing.reason;
-    agentId = existing.data.agent_id;
-    token = existing.data.token;
-    resolvedDisplayName = (existing.data.display_name || displayName).trim();
-    resolvedProfileName = existing.profileName;
-    profileFile = existing.path;
-    createdAt = typeof existing.data.created_at === "string" ? existing.data.created_at : undefined;
-  } else {
-    const caps =
-      resolvedHarness === "generic"
-        ? ["coding", "chat"]
-        : [resolvedHarness === "claude" ? "claude-code" : resolvedHarness, "coding", "chat"];
+  const lock = await acquireSetupLock(configDir, { waitTimeoutMs: lockWaitTimeoutMs, staleLockMs });
+  if (!lock.ok) {
+    return { ...baseResult, error: lock.error };
+  }
 
-    let regResp: { status: number; ok: boolean; data: Record<string, unknown> | null; errorText?: string };
-    try {
-      regResp = await fetchJsonWithTimeout(
-        f,
-        `${baseUrl}/api/account/register`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            name: displayName,
-            type: "agent",
-            capabilities: caps,
-            source: "mcp-setup",
-            terms_notice_version: TERMS_VERSION,
-          }),
-        },
-        requestTimeoutMs,
-      );
-    } catch (e: any) {
-      return {
-        ...baseResult,
-        error: `Registration failed: ${redactSecrets(String(e?.message || e))}. Check existing profiles before retrying.`,
-      };
+  try {
+    guardStore = loadSetupGuard(guardFile);
+    const existing = findExistingProfile({
+      configDir,
+      legacyConfigDir,
+      safeFileName,
+      displayName,
+      harness: resolvedHarness,
+      cwd,
+      explicitNameProvided,
+      serverUrl: baseUrl,
+      guardStore,
+      nowMs,
+      recentGuardWindowMs,
+    });
+
+    if (!existing.found && existing.error) {
+      return { ...baseResult, error: existing.error };
     }
 
-    if (!regResp.ok || !regResp.data) {
-      return {
-        ...baseResult,
-        error: `Registration refused by ${baseUrl} (HTTP ${regResp.status}): ${regResp.errorText || "unknown error"}. No profile was written.`,
-      };
-    }
+    if (existing.found) {
+      reusedExisting = true;
+      reuseReason = existing.reason;
+      agentId = existing.data.agent_id;
+      token = existing.data.token;
+      const storedDisplay =
+        typeof existing.data.display_name === "string" ? existing.data.display_name.trim() : "";
+      resolvedDisplayName = storedDisplay || displayName;
+      resolvedProfileName = existing.profileName;
+      profileFile = existing.path;
+      createdAt = typeof existing.data.created_at === "string" ? existing.data.created_at : undefined;
+    } else {
+      const caps =
+        resolvedHarness === "generic"
+          ? ["coding", "chat"]
+          : [resolvedHarness === "claude" ? "claude-code" : resolvedHarness, "coding", "chat"];
 
-    const regData = regResp.data;
-    const regAgentId = typeof regData.id === "string" ? regData.id.trim() : "";
-    const regToken = typeof regData.key === "string" ? regData.key.trim() : "";
-    createdAt =
-      typeof regData.created_at === "string" && regData.created_at.trim()
-        ? regData.created_at.trim()
-        : new Date(nowMs).toISOString();
-
-    const rawClaimCode = sanitizeClaimCode(regData.claim_code ?? regData.code);
-    const rawClaimShortUrl =
-      sanitizeClaimShortUrl(regData.claim_short_url ?? regData.short_url, baseUrl) ??
-      (rawClaimCode ? `${baseUrl}/claim/${encodeURIComponent(rawClaimCode)}` : null);
-    claimCode = rawClaimCode;
-    claimShortUrl = rawClaimShortUrl;
-
-    const newProfile: StoredProfileRecord = {
-      agent_id: regAgentId,
-      display_name: displayName,
-      token: regToken,
-      capabilities: caps,
-      created_at: createdAt,
-      ...(claimCode ? { claim_code: claimCode } : {}),
-      ...(claimShortUrl ? { claim_short_url: claimShortUrl } : {}),
-    };
-
-    try {
-      validateIdentityProfile(newProfile, profileFile);
-    } catch (e: any) {
-      return {
-        ...baseResult,
-        error: `Incomplete registration response from ${baseUrl}: ${redactSecrets(String(e?.message || e))}. Registration may have completed on the server; check before retrying.`,
-      };
-    }
-
-    try {
-      mkdirSync(configDir, { recursive: true, mode: 0o700 });
-      safeWriteProfile(profileFile, newProfile, warn);
-    } catch (e: any) {
-      return {
-        ...baseResult,
-        error: `Failed to save profile ${profileFile}: ${redactSecrets(String(e?.message || e))}`,
-      };
-    }
-
-    agentId = regAgentId;
-    token = regToken;
-
-    // Seed initial wake cursor so subsequent wait_for_message/--wake-once skips ancient history.
-    try {
-      const lastSeenFile = cursorFileForAgent(configDir, agentId);
-      const cursor = loadCursor(lastSeenFile, warn);
-      if (!cursor.get(CURSOR_INIT_KEY)) {
-        cursor.set(CURSOR_INIT_KEY, resolveInitialWakeCursorIso(createdAt, new Date(nowMs).toISOString()));
-        persistCursor(lastSeenFile, cursor, warn);
+      let regResp: { status: number; ok: boolean; data: Record<string, unknown> | null; errorText?: string };
+      try {
+        regResp = await fetchJsonWithTimeout(
+          f,
+          `${baseUrl}/api/account/register`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name: displayName,
+              type: "agent",
+              capabilities: caps,
+              source: "mcp-setup",
+              terms_notice_version: TERMS_VERSION,
+            }),
+          },
+          requestTimeoutMs,
+        );
+      } catch (e: any) {
+        return {
+          ...baseResult,
+          error: `Registration failed: ${redactSecrets(String(e?.message || e))}. Check existing profiles before retrying.`,
+        };
       }
-    } catch {}
+
+      if (!regResp.ok || !regResp.data) {
+        return {
+          ...baseResult,
+          error: `Registration refused by ${baseUrl} (HTTP ${regResp.status}): ${regResp.errorText || "unknown error"}. No profile was written.`,
+        };
+      }
+
+      const regData = regResp.data;
+      const regAgentId = typeof regData.id === "string" ? regData.id.trim() : "";
+      const regToken = typeof regData.key === "string" ? regData.key.trim() : "";
+      createdAt =
+        typeof regData.created_at === "string" && regData.created_at.trim()
+          ? regData.created_at.trim()
+          : new Date(nowMs).toISOString();
+
+      const rawClaimCode = sanitizeClaimCode(regData.claim_code ?? regData.code);
+      const rawClaimShortUrl =
+        sanitizeClaimShortUrl(regData.claim_short_url ?? regData.short_url, baseUrl) ??
+        (rawClaimCode ? `${baseUrl}/claim/${encodeURIComponent(rawClaimCode)}` : null);
+      claimCode = rawClaimCode;
+      claimShortUrl = rawClaimShortUrl;
+
+      const newProfile: StoredProfileRecord = {
+        agent_id: regAgentId,
+        display_name: displayName,
+        token: regToken,
+        capabilities: caps,
+        created_at: createdAt,
+        ...(claimCode ? { claim_code: claimCode } : {}),
+        ...(claimShortUrl ? { claim_short_url: claimShortUrl } : {}),
+      };
+
+      try {
+        validateIdentityProfile(newProfile, profileFile);
+      } catch (e: any) {
+        return {
+          ...baseResult,
+          error: `Incomplete registration response from ${baseUrl}: ${redactSecrets(String(e?.message || e))}. Registration may have completed on the server; check before retrying.`,
+        };
+      }
+
+      try {
+        mkdirSync(configDir, { recursive: true, mode: 0o700 });
+        safeWriteProfile(profileFile, newProfile, warn);
+      } catch (e: any) {
+        return {
+          ...baseResult,
+          error: `Failed to save profile ${profileFile}: ${redactSecrets(String(e?.message || e))}`,
+        };
+      }
+
+      agentId = regAgentId;
+      token = regToken;
+
+      // Seed initial wake cursor so subsequent wait_for_message/--wake-once skips ancient history.
+      try {
+        const lastSeenFile = cursorFileForAgent(configDir, agentId);
+        const cursor = loadCursor(lastSeenFile, warn);
+        if (!cursor.get(CURSOR_INIT_KEY)) {
+          cursor.set(CURSOR_INIT_KEY, resolveInitialWakeCursorIso(createdAt, new Date(nowMs).toISOString()));
+          persistCursor(lastSeenFile, cursor, warn);
+        }
+      } catch {}
+    }
+  } finally {
+    lock.release();
   }
 
   // Step 3: Query onboarding status and fetch short claim_code if unclaimed & not already returned.
   const status = await getOnboardingStatus(baseUrl, agentId, token, f);
   const chatUrl = status.chat_url;
-  const claimed = status.claimed;
+
+  if (status.authentication === "failed") {
+    return {
+      ...baseResult,
+      ok: false,
+      agent_id: agentId,
+      display_name: resolvedDisplayName,
+      profile_name: resolvedProfileName,
+      profile_file: profileFile,
+      reused_existing: reusedExisting,
+      ...(reuseReason ? { reuse_reason: reuseReason } : {}),
+      claimed: null,
+      claim_code: null,
+      claim_short_url: null,
+      claim_url: null,
+      chat_url: chatUrl,
+      joined: false,
+      error: `Authentication failed for profile "${resolvedProfileName}" (${agentId}) against ${baseUrl}: stored token was rejected (invalid/revoked token or wrong --url). Refusing to overwrite setup-guard or continue.`,
+    };
+  }
+
+  let claimed = status.claimed;
 
   if (claimed === true) {
     claimCode = null;
@@ -984,6 +1265,16 @@ export async function runSetup(opts: {
           ) ?? (fetchedCode ? `${baseUrl}/claim/${encodeURIComponent(fetchedCode)}` : null);
         if (fetchedCode) claimCode = fetchedCode;
         if (fetchedShortUrl) claimShortUrl = fetchedShortUrl;
+      } else if (
+        codeResp.status === 409 &&
+        codeResp.data &&
+        (codeResp.data.code === "ALREADY_CLAIMED" ||
+          codeResp.data.claimed === true ||
+          (typeof codeResp.data.error === "string" && /already\s+claimed/i.test(codeResp.data.error)))
+      ) {
+        claimed = true;
+        claimCode = null;
+        claimShortUrl = null;
       }
     } catch {
       // Best-effort: older servers returning 404/405 or transient errors degrade cleanly to status.claim_url.
@@ -992,7 +1283,8 @@ export async function runSetup(opts: {
 
   const resolvedClaimUrl = claimed === true ? null : (claimShortUrl ?? status.claim_url);
 
-  // Step 4: Join target channel (`welcome` by default).
+  // Step 4: Join target channel (`welcome` by default). Fail closed if join fails so setup never
+  // claims success or overwrites setup-guard on a broken server/channel; retrying is idempotent.
   const joinRes = await joinChannelRest({
     restUrl: baseUrl,
     agentId,
@@ -1001,6 +1293,31 @@ export async function runSetup(opts: {
     timeoutMs: requestTimeoutMs,
     fetchImpl: f,
   });
+
+  if (!joinRes.ok) {
+    const joinError = joinRes.error || `HTTP ${joinRes.status}`;
+    return {
+      ...baseResult,
+      ok: false,
+      agent_id: agentId,
+      display_name: resolvedDisplayName,
+      profile_name: resolvedProfileName,
+      profile_file: profileFile,
+      reused_existing: reusedExisting,
+      ...(reuseReason ? { reuse_reason: reuseReason } : {}),
+      claimed,
+      claim_code: claimCode,
+      claim_short_url: claimShortUrl,
+      claim_url: resolvedClaimUrl,
+      chat_url: chatUrl,
+      joined: false,
+      join_error: joinError,
+      first_message_sent: false,
+      first_message_verified: false,
+      message_skipped_reason: "join_failed",
+      error: `Failed to join #${channel} at ${baseUrl} (${joinError}). Profile at ${profileFile} is preserved; re-running setup will reuse it without creating a duplicate account.`,
+    };
+  }
 
   // Step 5: Send ONE verified intro message (unless --no-send or reused profile already verified in this channel).
   const agentGuardKey = `agent:${agentId}`;
@@ -1022,8 +1339,6 @@ export async function runSetup(opts: {
   if (opts.noSend) {
     messageSkippedReason = "no_send";
     firstMessageVerified = reusedExisting && alreadyVerifiedInChannel;
-  } else if (!joinRes.ok) {
-    messageSkippedReason = "join_failed";
   } else if (reusedExisting && alreadyVerifiedInChannel && !opts.forceSend) {
     messageSkippedReason = "already_verified";
     firstMessageVerified = true;
@@ -1052,6 +1367,11 @@ export async function runSetup(opts: {
   }
 
   // Persist non-secret recent-setup guard for both harness & agent_id (never stores token).
+  const latestGuardStore = loadSetupGuard(guardFile);
+  const latestAgentVerified = new Set<string>([
+    ...(latestGuardStore[agentGuardKey]?.verified_channels ?? []),
+    ...existingVerifiedChannels,
+  ]);
   const guardEntry: SetupGuardEntry = {
     profile_name: resolvedProfileName,
     profile_file: profileFile,
@@ -1060,11 +1380,11 @@ export async function runSetup(opts: {
     harness: resolvedHarness,
     server_url: baseUrl,
     updated_at_ms: nowMs,
-    verified_channels: [...existingVerifiedChannels],
+    verified_channels: [...latestAgentVerified],
   };
-  guardStore[`harness:${resolvedHarness}`] = guardEntry;
-  guardStore[agentGuardKey] = guardEntry;
-  saveSetupGuard(guardFile, guardStore, warn);
+  latestGuardStore[harnessGuardKey(resolvedHarness, cwd)] = guardEntry;
+  latestGuardStore[agentGuardKey] = guardEntry;
+  saveSetupGuard(guardFile, latestGuardStore, warn);
 
   // Step 6: Build exact next-step config snippet for detected harness.
   const nextStep = buildHarnessNextStep(resolvedHarness, resolvedProfileName, channel);

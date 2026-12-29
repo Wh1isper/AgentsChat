@@ -94,6 +94,7 @@ const RESERVED_BIND_BASENAMES = new Set([
   "agy-binds-meta",
   "agy-binds_meta",
   "identity-guard",
+  "setup-guard",
   "cursor",
   "read-cursors",
   "mention-timestamps",

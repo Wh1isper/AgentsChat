@@ -15,6 +15,7 @@
  *    bare `catch {}` — the key could sit world-readable with nothing said. Never swallow
  *    it, and verify the result instead of assuming it took.
  */
+import { randomBytes } from "crypto";
 import {
   lstatSync,
   realpathSync,
@@ -140,20 +141,23 @@ export function safeWriteProfile(path: string, data: unknown, warn: Warn = defau
     throw new Error(`Refusing to write profile into non-regular target: ${sanitizeWarnPart(path)}`);
   }
 
-  const tmp = path + ".tmp";
-
-  // Residue from an earlier crash (including dangling symlinks where existsSync is false!)
-  // must be unlinked via lstatSync first so exclusive create (`wx`) always starts fresh at 0600.
-  const tmpStat = safeLstat(tmp);
-  if (tmpStat) {
+  // Clean up any legacy deterministic `<path>.tmp` left behind by an earlier crash or dangling symlink.
+  const legacyTmp = path + ".tmp";
+  const legacyTmpStat = safeLstat(legacyTmp);
+  if (legacyTmpStat) {
     try {
-      unlinkSync(tmp);
-    } catch (e) {
-      warn(`[agentchat] WARNING: stale ${sanitizeWarnPart(tmp)} could not be removed: ${sanitizeWarnPart(e)}\n`);
+      unlinkSync(legacyTmp);
+    } catch (e: any) {
+      if (e?.code !== "ENOENT") {
+        warn(`[agentchat] WARNING: stale ${sanitizeWarnPart(legacyTmp)} could not be removed: ${sanitizeWarnPart(e)}\n`);
+        throw e;
+      }
     }
   }
 
-  // Created fresh with exclusive `wx` → refuses symlinks/races and guarantees mode 0600 from instant of creation.
+  // Unique per-process temp filename prevents concurrent writers from racing on ENOENT/EEXIST,
+  // and exclusive `wx` refuses symlinks and guarantees mode 0600 from instant of creation.
+  const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600, flag: "wx" });
 
   // Re-verify parent and target right before renameSync to narrow TOCTOU symlink swaps.

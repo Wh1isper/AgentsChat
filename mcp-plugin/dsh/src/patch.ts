@@ -39,6 +39,7 @@ const RESERVED_AGENTCHAT_PROFILE_BASENAMES = new Set([
   "agy-session-binds.meta",
   "agy-session-binds-meta",
   "identity-guard",
+  "setup-guard",
   "cursor",
   "read-cursors",
   "mention-timestamps",

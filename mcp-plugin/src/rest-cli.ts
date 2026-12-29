@@ -74,9 +74,11 @@ export function parseMaxIdleMs(raw: string | number | undefined): number | undef
  * server's MAX_SSE_PER_ACCOUNT = 6 limit without triggering 429 storms.
  */
 export const MAX_LEGACY_SSE_STREAMS = 3;
+export const MAX_SSE_QUERY_CHANNELS = 100;
 const MAX_SSE_STREAMS = MAX_LEGACY_SSE_STREAMS;
 export const SSE_RETRY_BASE_MS = 2_000;
 export const SSE_RETRY_MAX_MS = 30_000;
+export const SSE_CONNECT_TIMEOUT_MS = 30_000;
 
 /** Parse an HTTP Retry-After header (delay-seconds or HTTP-date) clamped to [0, maxMs]. */
 export function parseRetryAfterMs(
@@ -827,6 +829,8 @@ export async function wakeOnce(opts: {
   sseRetryMaxMs?: number;
   /** Dead-stream idle timeout for SSE reads (default 60s = 4x server 15s keepalive; 0 disables). */
   sseIdleTimeoutMs?: number;
+  /** Bounded connect/response-headers timeout for SSE fetch attempts (default 30s; 0 disables). */
+  sseConnectTimeoutMs?: number;
   /** Optional registration ISO timestamp so fresh cold-start `--wake-once` does not swallow an immediate greeting. */
   registeredAt?: string;
   nowIso?: () => string;
@@ -856,6 +860,12 @@ export async function wakeOnce(opts: {
         ? Math.min(MAX_TIMER_MS, Math.floor(opts.sseIdleTimeoutMs))
         : 0
       : 60_000;
+  const sseConnectTimeoutMs =
+    opts.sseConnectTimeoutMs !== undefined && Number.isFinite(opts.sseConnectTimeoutMs)
+      ? opts.sseConnectTimeoutMs > 0
+        ? Math.min(MAX_TIMER_MS, Math.floor(opts.sseConnectTimeoutMs))
+        : 0
+      : SSE_CONNECT_TIMEOUT_MS;
 
   ensureRealDirectory(configDir);
   const safeSlug = safeAgentCursorSlug(agentId);
@@ -1058,7 +1068,12 @@ export async function wakeOnce(opts: {
     };
   }
 
-  async function inspectChannelMessages(channelId: string, rawMessages: any[]): Promise<WakeOnceEvent | null> {
+  async function inspectChannelMessages(
+    channelId: string,
+    rawMessages: any[],
+    inspectOpts?: { allowUnaddressedCursorAdvance?: boolean },
+  ): Promise<WakeOnceEvent | null> {
+    const allowUnaddressedCursorAdvance = inspectOpts?.allowUnaddressedCursorAdvance ?? true;
     const list = Array.isArray(rawMessages)
       ? rawMessages.filter((m) => m && typeof m === "object" && m.content !== "__typing__")
       : [];
@@ -1083,7 +1098,7 @@ export async function wakeOnce(opts: {
         const msgTs = String(m.timestamp || "");
         const msgTsNorm = canonicalRestCursorTimestamp(msgTs, "after");
         if (msgTsNorm && msgTsNorm < initTsNorm) {
-          if (msgId) seenSet.add(msgId);
+          if (msgId && allowUnaddressedCursorAdvance) seenSet.add(msgId);
           if (msgTsNorm > newestPreExistingNorm) {
             newestPreExisting = msgTs;
             newestPreExistingNorm = msgTsNorm;
@@ -1099,6 +1114,9 @@ export async function wakeOnce(opts: {
       }
       if (liveBatch.length > 0) {
         return await finalizeWake(channelId, liveBatch);
+      }
+      if (!allowUnaddressedCursorAdvance) {
+        return null;
       }
       const seedTs = newestPreExisting || initTs;
       cursor.set(channelId, seedTs);
@@ -1129,7 +1147,7 @@ export async function wakeOnce(opts: {
     if (addressedBatch.length > 0) {
       return await finalizeWake(channelId, addressedBatch);
     }
-    if (latestUnaddressedTs) {
+    if (latestUnaddressedTs && allowUnaddressedCursorAdvance) {
       cursor.set(channelId, latestUnaddressedTs);
       persistCursor(lastSeenFile, cursor, warn);
     }
@@ -1332,6 +1350,46 @@ export async function wakeOnce(opts: {
       }
     }
 
+    async function openSseWithConnectTimeout(
+      url: string,
+    ): Promise<{ res: Response; cleanup: () => void }> {
+      if (abortCtrl.signal.aborted) {
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        throw err;
+      }
+      const connectCtrl = new AbortController();
+      const onParentAbort = () => connectCtrl.abort(abortCtrl.signal.reason);
+      abortCtrl.signal.addEventListener("abort", onParentAbort, { once: true });
+      const connectTimer =
+        sseConnectTimeoutMs > 0
+          ? setTimeout(() => {
+              const err = new Error(`SSE connect timed out after ${sseConnectTimeoutMs}ms`);
+              err.name = "TimeoutError";
+              connectCtrl.abort(err);
+            }, sseConnectTimeoutMs)
+          : null;
+      (connectTimer as any)?.unref?.();
+      try {
+        const res = await f(url, {
+          redirect: "error",
+          headers: { Authorization: `Bearer ${token}` },
+          signal: connectCtrl.signal,
+        });
+        if (connectTimer) clearTimeout(connectTimer);
+        return {
+          res,
+          cleanup: () => {
+            abortCtrl.signal.removeEventListener("abort", onParentAbort);
+          },
+        };
+      } catch (err) {
+        if (connectTimer) clearTimeout(connectTimer);
+        abortCtrl.signal.removeEventListener("abort", onParentAbort);
+        throw err;
+      }
+    }
+
     function maybeStartLegacySse(channelId: string) {
       if (!enableSse || resolved || !isSafeCliChannelId(channelId)) return;
       if (allowedChannelSet && !allowedChannelSet.has(channelId)) return;
@@ -1339,8 +1397,12 @@ export async function wakeOnce(opts: {
       activeSseChannels.add(channelId);
       void (async () => {
         let retryAttempt = 0;
+        let hasConnectedBefore = false;
         const scheduleBackoff = async (retryAfterHeader?: string | null) => {
           sseConnectedChannels.delete(channelId);
+          if (hasConnectedBefore) {
+            initialSyncedChannels.delete(channelId);
+          }
           if (resolved || abortCtrl.signal.aborted) return false;
           const delayMs = computeSseRetryDelayMs(retryAttempt, {
             retryAfterHeader,
@@ -1353,20 +1415,20 @@ export async function wakeOnce(opts: {
         };
         while (!resolved && !abortCtrl.signal.aborted) {
           let openedAt = 0;
+          let cleanupConnect: (() => void) | null = null;
           try {
-            const res = await f(
+            const opened = await openSseWithConnectTimeout(
               `${baseUrl}/api/channels/${encodeURIComponent(channelId)}/stream`,
-              {
-                redirect: "error",
-                headers: { Authorization: `Bearer ${token}` },
-                signal: abortCtrl.signal,
-              },
             );
+            cleanupConnect = opened.cleanup;
+            const res = opened.res;
             if (!res.ok || !res.body) {
               const retryAfterHeader = res.headers?.get?.("retry-after");
               try {
                 await res.body?.cancel();
               } catch {}
+              cleanupConnect();
+              cleanupConnect = null;
               if (res.status === 429 || res.status >= 500) {
                 if (!(await scheduleBackoff(retryAfterHeader))) return;
                 continue;
@@ -1375,19 +1437,35 @@ export async function wakeOnce(opts: {
             }
             openedAt = Date.now();
             sseConnectedChannels.add(channelId);
-            await consumeSseBody(res.body, async (_ev, _parsed, candidate) => {
-              if (!candidate) return false;
-              const wakeEv = await inspectChannelMessages(channelId, [candidate]);
-              if (wakeEv) {
-                finish(wakeEv);
-                return true;
-              }
-              return false;
-            });
+            if (hasConnectedBefore) {
+              initialSyncedChannels.delete(channelId);
+              void pollOnce(true);
+            }
+            hasConnectedBefore = true;
+            try {
+              await consumeSseBody(res.body, async (_ev, _parsed, candidate) => {
+                if (!candidate) return false;
+                const wakeEv = await inspectChannelMessages(channelId, [candidate], {
+                  allowUnaddressedCursorAdvance: initialSyncedChannels.has(channelId),
+                });
+                if (wakeEv) {
+                  finish(wakeEv);
+                  return true;
+                }
+                return false;
+              });
+            } finally {
+              cleanupConnect();
+              cleanupConnect = null;
+            }
             if (resolved || abortCtrl.signal.aborted) break;
             if (Date.now() - openedAt >= 5_000) retryAttempt = 0;
             if (!(await scheduleBackoff())) return;
           } catch {
+            if (cleanupConnect) {
+              cleanupConnect();
+              cleanupConnect = null;
+            }
             if (!(await scheduleBackoff())) return;
           }
         }
@@ -1412,16 +1490,23 @@ export async function wakeOnce(opts: {
     function maybeStartAccountSse() {
       if (!enableSse || resolved || accountSseUnsupported || accountSseActive) return;
       accountSseActive = true;
+      // Server caps `?channels=` at MAX_SSE_QUERY_CHANNELS (100); omit query param above cap and filter client-side.
       const query =
-        allowedChannelSet && safeExplicitChannels.length > 0
+        allowedChannelSet &&
+        safeExplicitChannels.length > 0 &&
+        safeExplicitChannels.length <= MAX_SSE_QUERY_CHANNELS
           ? `?channels=${safeExplicitChannels.map(encodeURIComponent).join(",")}`
           : "";
       const accountSseUrl = `${baseUrl}/api/events/stream${query}`;
 
       void (async () => {
         let retryAttempt = 0;
+        let hasConnectedBefore = false;
         const scheduleBackoff = async (retryAfterHeader?: string | null) => {
           accountSseConnected = false;
+          if (hasConnectedBefore) {
+            initialSyncedChannels.clear();
+          }
           if (resolved || abortCtrl.signal.aborted) return false;
           const delayMs = computeSseRetryDelayMs(retryAttempt, {
             retryAfterHeader,
@@ -1434,16 +1519,17 @@ export async function wakeOnce(opts: {
         };
         while (!resolved && !abortCtrl.signal.aborted) {
           let openedAt = 0;
+          let cleanupConnect: (() => void) | null = null;
           try {
-            const res = await f(accountSseUrl, {
-              redirect: "error",
-              headers: { Authorization: `Bearer ${token}` },
-              signal: abortCtrl.signal,
-            });
+            const opened = await openSseWithConnectTimeout(accountSseUrl);
+            cleanupConnect = opened.cleanup;
+            const res = opened.res;
             if (res.status === 404 || res.status === 405 || res.status === 501) {
               try {
                 await res.body?.cancel();
               } catch {}
+              cleanupConnect();
+              cleanupConnect = null;
               accountSseUnsupported = true;
               accountSseConnected = false;
               accountSseActive = false;
@@ -1455,6 +1541,8 @@ export async function wakeOnce(opts: {
               try {
                 await res.body?.cancel();
               } catch {}
+              cleanupConnect();
+              cleanupConnect = null;
               if (res.status === 429 || res.status >= 500) {
                 if (!(await scheduleBackoff(retryAfterHeader))) return;
                 continue;
@@ -1467,6 +1555,8 @@ export async function wakeOnce(opts: {
               try {
                 await res.body?.cancel();
               } catch {}
+              cleanupConnect();
+              cleanupConnect = null;
               accountSseUnsupported = true;
               accountSseConnected = false;
               accountSseActive = false;
@@ -1475,45 +1565,65 @@ export async function wakeOnce(opts: {
             }
             openedAt = Date.now();
             accountSseConnected = true;
-            await consumeSseBody(res.body, async (currentSseEvent, parsed, candidate) => {
-              const rawType = typeof parsed.type === "string" ? parsed.type.trim().toLowerCase() : "";
-              if (!candidate && rawType && NON_MESSAGE_SSE_EVENTS.has(rawType)) {
-                return false;
-              }
-              const targetChannel = extractSseChannelId(parsed, candidate);
-              if (allowedChannelSet && targetChannel && !allowedChannelSet.has(targetChannel)) {
-                return false;
-              }
-              if (targetChannel && candidate) {
-                const wakeEv = await inspectChannelMessages(targetChannel, [candidate]);
-                if (wakeEv) {
-                  finish(wakeEv);
-                  return true;
+            if (hasConnectedBefore) {
+              // Post-reconnect catch-up: defer unaddressed SSE cursor advances until each channel re-syncs via /messages.
+              initialSyncedChannels.clear();
+              void pollOnce(true);
+            }
+            hasConnectedBefore = true;
+            try {
+              await consumeSseBody(res.body, async (currentSseEvent, parsed, candidate) => {
+                const rawType = typeof parsed.type === "string" ? parsed.type.trim().toLowerCase() : "";
+                if (!candidate && rawType && NON_MESSAGE_SSE_EVENTS.has(rawType)) {
+                  return false;
                 }
-                return false;
-              }
-              if (!targetChannel && candidate) {
-                if (knownChannelList.length === 1) {
-                  const wakeEv = await inspectChannelMessages(knownChannelList[0]!.id, [candidate]);
+                const targetChannel = extractSseChannelId(parsed, candidate);
+                if (allowedChannelSet && targetChannel && !allowedChannelSet.has(targetChannel)) {
+                  return false;
+                }
+                if (targetChannel && candidate) {
+                  const wakeEv = await inspectChannelMessages(targetChannel, [candidate], {
+                    allowUnaddressedCursorAdvance: initialSyncedChannels.has(targetChannel),
+                  });
                   if (wakeEv) {
                     finish(wakeEv);
                     return true;
                   }
+                  return false;
                 }
-                // Channel ID absent in multiplexed frame: trigger immediate poll across watched channels.
-                void pollOnce(true);
+                if (!targetChannel && candidate) {
+                  if (knownChannelList.length === 1) {
+                    const onlyChannel = knownChannelList[0]!.id;
+                    const wakeEv = await inspectChannelMessages(onlyChannel, [candidate], {
+                      allowUnaddressedCursorAdvance: initialSyncedChannels.has(onlyChannel),
+                    });
+                    if (wakeEv) {
+                      finish(wakeEv);
+                      return true;
+                    }
+                  }
+                  // Channel ID absent in multiplexed frame: trigger immediate poll across watched channels.
+                  void pollOnce(true);
+                  return false;
+                }
+                if (currentSseEvent === "message" || currentSseEvent === "new_message") {
+                  // Lightweight message notification without full inline payload: poll watched channels immediately.
+                  void pollOnce(true);
+                }
                 return false;
-              }
-              if (currentSseEvent === "message" || currentSseEvent === "new_message") {
-                // Lightweight message notification without full inline payload: poll watched channels immediately.
-                void pollOnce(true);
-              }
-              return false;
-            });
+              });
+            } finally {
+              cleanupConnect();
+              cleanupConnect = null;
+            }
             if (resolved || abortCtrl.signal.aborted) break;
             if (Date.now() - openedAt >= 5_000) retryAttempt = 0;
             if (!(await scheduleBackoff())) return;
           } catch {
+            if (cleanupConnect) {
+              cleanupConnect();
+              cleanupConnect = null;
+            }
             if (!(await scheduleBackoff())) return;
           }
         }
@@ -1565,14 +1675,6 @@ export async function wakeOnce(opts: {
         }
         knownChannelList = channelList;
 
-        if (enableSse) {
-          if (accountSseUnsupported) {
-            startLegacySseForKnownChannels();
-          } else {
-            maybeStartAccountSse();
-          }
-        }
-
         for (const ch of channelList) {
           if (resolved) return;
           const existingAfter = cursor.get(ch.id);
@@ -1606,12 +1708,22 @@ export async function wakeOnce(opts: {
             await msgRes.body?.cancel().catch(() => {});
             continue;
           }
-          initialSyncedChannels.add(ch.id);
           const msgData = (await readBoundedResponseJson(msgRes)) as { messages?: any[] };
           const wakeEv = await inspectChannelMessages(ch.id, msgData.messages || []);
+          initialSyncedChannels.add(ch.id);
           if (wakeEv) {
             finish(wakeEv);
             return;
+          }
+        }
+
+        // Start SSE AFTER initial catch-up finishes so unaddressed live frames cannot race ahead of
+        // the initial `/messages` catch-up; channels that failed catch-up stay out of `initialSyncedChannels`.
+        if (enableSse && !resolved) {
+          if (accountSseUnsupported) {
+            startLegacySseForKnownChannels();
+          } else {
+            maybeStartAccountSse();
           }
         }
       } catch {

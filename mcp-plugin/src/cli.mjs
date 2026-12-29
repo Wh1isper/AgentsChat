@@ -56,14 +56,15 @@ const dshMode = args.includes("--dsh");
 if ([connectorMode, codexMode, botsMode, museMode, dshMode].filter(Boolean).length > 1) {
   throw new Error("Choose only one bridge mode");
 }
-const helpRequested = args.includes("--help") || args.includes("-h");
+const filteredArgs = args.filter((a) => a !== "--supervise");
+const helpRequested = filteredArgs.includes("--help") || filteredArgs.includes("-h");
 const setupRequested =
   !connectorMode &&
   !codexMode &&
   !botsMode &&
   !museMode &&
   !dshMode &&
-  (args[0] === "setup" || args.includes("--setup-wizard"));
+  (filteredArgs[0] === "setup" || filteredArgs.includes("--setup-wizard"));
 const oneShotRequested =
   helpRequested ||
   setupRequested ||
@@ -159,8 +160,6 @@ connector/README.md and CHANGELOG.md.
 Source: https://github.com/swswordholy-tech/AgentsChat/tree/main/mcp-plugin`);
   process.exit(0);
 }
-
-const filteredArgs = args.filter((a) => a !== "--supervise");
 
 /**
  * Parent strips --supervise / AGENTCHAT_WAKE_SUPERVISE and respawns the same

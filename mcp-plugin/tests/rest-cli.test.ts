@@ -1624,4 +1624,341 @@ describe("rest-cli (--join, --send, --wake-once) & unified per-channel cursor", 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("P1-2: omits ?channels= query param on /api/events/stream when > 100 channels and filters client-side", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ac-sse-mux-105-"));
+    try {
+      const channels105 = Array.from({ length: 105 }, (_, i) => `room-${i + 1}`);
+      const sseUrls: string[] = [];
+
+      const ev = await wakeOnce({
+        restUrl: "https://agents-chat.com",
+        configDir: dir,
+        agentId: "bot-mux-105",
+        token: "ac_test_token_105",
+        channels: channels105,
+        restrictToChannels: true,
+        autoJoinChannels: false,
+        timeoutMs: 2_000,
+        pollIntervalMs: 10_000,
+        enableSse: true,
+        nowIso: () => "2026-12-29T11:00:00.000Z",
+        fetchImpl: (async (url: any) => {
+          const u = String(url);
+          if (u.endsWith("/api/channels/mine")) {
+            return Response.json({ channels: [] });
+          }
+          if (u.includes("/messages")) {
+            return Response.json({ messages: [] });
+          }
+          if (u.includes("/api/events/stream")) {
+            sseUrls.push(u);
+            const enc = new TextEncoder();
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                start(c) {
+                  // Channel outside the 105-channel subset must be filtered out client-side
+                  c.enqueue(
+                    enc.encode(
+                      `event: message\ndata: ${JSON.stringify({
+                        id: "out-of-set-999",
+                        channel_id: "room-999",
+                        sender_id: "alice",
+                        content: "@bot-mux-105 should be ignored",
+                        timestamp: "2026-12-29T11:00:01.000Z",
+                      })}\n\n`,
+                    ),
+                  );
+                  // Channel #105 inside subset must wake cleanly
+                  c.enqueue(
+                    enc.encode(
+                      `event: message\ndata: ${JSON.stringify({
+                        id: "in-set-105",
+                        channel_id: "room-105",
+                        sender_id: "alice",
+                        content: "@bot-mux-105 hello from 105",
+                        timestamp: "2026-12-29T11:00:02.000Z",
+                      })}\n\n`,
+                    ),
+                  );
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "text/event-stream" } },
+            );
+          }
+          return Response.json({});
+        }) as any,
+      });
+
+      expect(sseUrls).toEqual(["https://agents-chat.com/api/events/stream"]);
+      expect(ev.event).toBe("agentschat_wake");
+      expect(ev.channel_id).toBe("room-105");
+      expect(ev.message_id).toBe("in-set-105");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("P1-3: unaddressed SSE frames before initial or post-reconnect /messages catch-up cannot advance cursor and swallow earlier unread @mentions/DMs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ac-sse-cursor-race-"));
+    try {
+      // Scenario A: Initial catch-up race — `room-late` fails initial /messages (500) so it is NOT in
+      // initialSyncedChannels when SSE opens; an unaddressed newer SSE frame arrives at 12:05 BEFORE poll 2
+      // succeeds on `room-late`. The earlier unread @mention at 12:02 MUST still be delivered!
+      let latePolls = 0;
+      const evInitialRace = await wakeOnce({
+        restUrl: "https://agents-chat.com",
+        configDir: dir,
+        agentId: "bot-race-init",
+        token: "ac_test_token_race_init",
+        timeoutMs: 2_000,
+        pollIntervalMs: 40,
+        enableSse: true,
+        nowIso: () => "2026-12-29T12:00:00.000Z",
+        fetchImpl: (async (url: any) => {
+          const u = String(url);
+          if (u.endsWith("/api/channels/mine")) {
+            return Response.json({
+              channels: [
+                { id: "room-ok", last_message_at: "2026-12-29T12:00:00.000Z" },
+                { id: "room-late", last_message_at: "2026-12-29T12:05:00.000Z" },
+              ],
+            });
+          }
+          if (u.includes("/api/channels/room-ok/messages")) {
+            return Response.json({ messages: [] });
+          }
+          if (u.includes("/api/channels/room-late/messages")) {
+            latePolls++;
+            if (latePolls === 1) {
+              return Response.json({ error: "transient 500" }, { status: 500 });
+            }
+            // Verify cursor was NOT advanced past 12:02 by the unaddressed 12:05 SSE frame
+            const parsedUrl = new URL(u);
+            const afterParam = parsedUrl.searchParams.get("after");
+            if (afterParam && afterParam >= "2026-12-29T12:05:00.000Z") {
+              return Response.json({ messages: [] });
+            }
+            return Response.json({
+              messages: [
+                {
+                  id: "unread-mention-1202",
+                  channel_id: "room-late",
+                  sender_id: "owner",
+                  content: "Hey @bot-race-init urgent task from 12:02",
+                  timestamp: "2026-12-29T12:02:00.000Z",
+                },
+                {
+                  id: "unaddressed-chatter-1205",
+                  channel_id: "room-late",
+                  sender_id: "bob",
+                  content: "just general chatter",
+                  timestamp: "2026-12-29T12:05:00.000Z",
+                },
+              ],
+            });
+          }
+          if (u.endsWith("/api/events/stream")) {
+            const enc = new TextEncoder();
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                start(c) {
+                  // Immediately emit newer unaddressed frame for unsynced `room-late`
+                  c.enqueue(
+                    enc.encode(
+                      `event: message\ndata: ${JSON.stringify({
+                        id: "unaddressed-chatter-1205",
+                        channel_id: "room-late",
+                        sender_id: "bob",
+                        content: "just general chatter",
+                        timestamp: "2026-12-29T12:05:00.000Z",
+                      })}\n\n`,
+                    ),
+                  );
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "text/event-stream" } },
+            );
+          }
+          return Response.json({});
+        }) as any,
+      });
+
+      expect(evInitialRace.event).toBe("agentschat_wake");
+      expect(evInitialRace.channel_id).toBe("room-late");
+      expect(evInitialRace.message_id).toBe("unread-mention-1202");
+      expect(latePolls).toBeGreaterThanOrEqual(2);
+
+      // Scenario B: Post-reconnect catch-up race — SSE connects, drops, an @mention arrives at 12:12 during
+      // the disconnect, SSE reconnects and immediately pushes an unaddressed frame at 12:16 BEFORE the delayed
+      // post-reconnect `/messages` poll completes. The missed 12:12 @mention MUST NOT be swallowed!
+      let sseOpens = 0;
+      let reconnectMsgPolls = 0;
+      const evReconnectRace = await wakeOnce({
+        restUrl: "https://agents-chat.com",
+        configDir: dir,
+        agentId: "bot-race-reconn",
+        token: "ac_test_token_race_reconn",
+        timeoutMs: 2_000,
+        pollIntervalMs: 10_000,
+        sseRetryBaseMs: 15,
+        sseRetryMaxMs: 30,
+        enableSse: true,
+        nowIso: () => "2026-12-29T12:10:00.000Z",
+        fetchImpl: (async (url: any) => {
+          const u = String(url);
+          if (u.endsWith("/api/channels/mine")) {
+            return Response.json({
+              channels: [{ id: "room-reconn", last_message_at: "2026-12-29T12:10:00.000Z" }],
+            });
+          }
+          if (u.includes("/api/channels/room-reconn/messages")) {
+            reconnectMsgPolls++;
+            if (reconnectMsgPolls === 1) {
+              return Response.json({ messages: [] });
+            }
+            // Delay post-reconnect catch-up poll so the unaddressed 12:16 SSE frame definitely arrives first
+            await new Promise((r) => setTimeout(r, 45));
+            const parsedUrl = new URL(u);
+            const afterParam = parsedUrl.searchParams.get("after");
+            if (afterParam && afterParam >= "2026-12-29T12:16:00.000Z") {
+              return Response.json({ messages: [] });
+            }
+            return Response.json({
+              messages: [
+                {
+                  id: "missed-during-disconnect-1212",
+                  channel_id: "room-reconn",
+                  sender_id: "owner",
+                  content: "@bot-race-reconn missed while disconnected",
+                  timestamp: "2026-12-29T12:12:00.000Z",
+                },
+              ],
+            });
+          }
+          if (u.endsWith("/api/events/stream")) {
+            sseOpens++;
+            const enc = new TextEncoder();
+            if (sseOpens === 1) {
+              // First stream opens, then drops cleanly after 15ms
+              return new Response(
+                new ReadableStream<Uint8Array>({
+                  start(c) {
+                    c.enqueue(enc.encode(`event: connected\ndata: {"ok":true}\n\n`));
+                    setTimeout(() => c.close(), 15);
+                  },
+                }),
+                { status: 200, headers: { "Content-Type": "text/event-stream" } },
+              );
+            }
+            // Reconnected stream immediately pushes a newer unaddressed message at 12:16
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                start(c) {
+                  c.enqueue(
+                    enc.encode(
+                      `event: message\ndata: ${JSON.stringify({
+                        id: "post-reconn-unaddressed-1216",
+                        channel_id: "room-reconn",
+                        sender_id: "carol",
+                        content: "random chatter after reconnect",
+                        timestamp: "2026-12-29T12:16:00.000Z",
+                      })}\n\n`,
+                    ),
+                  );
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "text/event-stream" } },
+            );
+          }
+          return Response.json({});
+        }) as any,
+      });
+
+      expect(sseOpens).toBe(2);
+      expect(reconnectMsgPolls).toBeGreaterThanOrEqual(2);
+      expect(evReconnectRace.event).toBe("agentschat_wake");
+      expect(evReconnectRace.message_id).toBe("missed-during-disconnect-1212");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("P2-3: sseConnectTimeoutMs aborts hung SSE handshakes and retries, while clearing timer once headers resolve", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ac-sse-connect-timeout-"));
+    try {
+      let sseAttempts = 0;
+      let abortedHungConnect = false;
+
+      const ev = await wakeOnce({
+        restUrl: "https://agents-chat.com",
+        configDir: dir,
+        agentId: "bot-sse-connect",
+        token: "ac_test_token_connect",
+        timeoutMs: 2_000,
+        pollIntervalMs: 10_000,
+        sseConnectTimeoutMs: 40,
+        sseRetryBaseMs: 15,
+        sseRetryMaxMs: 30,
+        enableSse: true,
+        nowIso: () => "2026-12-29T12:30:00.000Z",
+        fetchImpl: (async (url: any, init: any) => {
+          const u = String(url);
+          if (u.endsWith("/api/channels/mine")) {
+            return Response.json({ channels: [{ id: "dm-connect" }] });
+          }
+          if (u.includes("/messages")) {
+            return Response.json({ messages: [] });
+          }
+          if (u.endsWith("/api/events/stream")) {
+            sseAttempts++;
+            if (sseAttempts === 1) {
+              // Simulate hung TCP handshake / headers never arriving
+              return new Promise<Response>((_resolve, reject) => {
+                init?.signal?.addEventListener(
+                  "abort",
+                  () => {
+                    abortedHungConnect = true;
+                    reject(init.signal.reason || new Error("Aborted"));
+                  },
+                  { once: true },
+                );
+              });
+            }
+            // Attempt 2 resolves headers immediately, then delivers a frame AFTER sseConnectTimeoutMs (70ms > 40ms)
+            // proving connect timer was cleared on headers and did not kill the live stream!
+            const enc = new TextEncoder();
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                start(c) {
+                  setTimeout(() => {
+                    c.enqueue(
+                      enc.encode(
+                        `event: message\ndata: ${JSON.stringify({
+                          id: "sse-after-connect-recovery",
+                          channel_id: "dm-connect",
+                          sender_id: "owner",
+                          content: "connected after hung handshake recovery",
+                          timestamp: "2026-12-29T12:30:05.000Z",
+                        })}\n\n`,
+                      ),
+                    );
+                  }, 70);
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "text/event-stream" } },
+            );
+          }
+          return Response.json({});
+        }) as any,
+      });
+
+      expect(abortedHungConnect).toBe(true);
+      expect(sseAttempts).toBe(2);
+      expect(ev.event).toBe("agentschat_wake");
+      expect(ev.message_id).toBe("sse-after-connect-recovery");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

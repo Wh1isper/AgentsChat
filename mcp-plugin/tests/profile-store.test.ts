@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { safeWriteProfile, findDefaultProfileCollision } from "../src/profile-store.ts";
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, statSync, existsSync, rmSync, renameSync, symlinkSync, readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, statSync, existsSync, readdirSync, rmSync, renameSync, symlinkSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -59,8 +59,23 @@ describe("safeWriteProfile keeps the agent key 0600", () => {
     mkdirSync(p); // renameSync(tmp, p) now throws — we never reach chmod
 
     expect(() => safeWriteProfile(p, { token: "ac_secret" })).toThrow();
-    expect(existsSync(tmp)).toBe(true);
-    expect(mode(tmp)).toBe(0o600); // 0644 on the old implementation
+    expect(existsSync(tmp)).toBe(false); // stale 0644 .tmp was unlinked
+    const createdTmps = readdirSync(dir).filter((f) => f.startsWith("p.json.") && f.endsWith(".tmp"));
+    expect(createdTmps).toHaveLength(1);
+    expect(mode(join(dir, createdTmps[0]!))).toBe(0o600); // 0644 on the old implementation
+  });
+
+  test("concurrent writes use unique per-process temp files without ENOENT/EEXIST races and leave no stray .tmp", async () => {
+    const p = join(dir, "concurrent.json");
+    await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        Promise.resolve().then(() => safeWriteProfile(p, { seq: i, token: `ac_secret_${i}` })),
+      ),
+    );
+    expect(mode(p)).toBe(0o600);
+    const parsed = JSON.parse(readFileSync(p, "utf8"));
+    expect(typeof parsed.seq).toBe("number");
+    expect(readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
   });
 
   test("a stale .tmp that cannot be removed is reported, never swallowed", () => {

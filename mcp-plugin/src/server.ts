@@ -4862,6 +4862,7 @@ async function registerAndConnectProfile(
     "agy-session-binds",
     "agy-binds",
     "identity-guard",
+    "setup-guard",
     "cloud-agents",
     "__proto__",
     "constructor",

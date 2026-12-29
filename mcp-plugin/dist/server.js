@@ -2448,6 +2448,7 @@ var RESERVED_BIND_BASENAMES = new Set([
   "agy-binds-meta",
   "agy-binds_meta",
   "identity-guard",
+  "setup-guard",
   "cursor",
   "read-cursors",
   "mention-timestamps",
@@ -3993,6 +3994,7 @@ import { isAbsolute as isAbsolute7, join as join10, parse as parse6, resolve as 
 import { spawnSync as spawnSync2 } from "node:child_process";
 
 // src/profile-store.ts
+import { randomBytes as randomBytes2 } from "crypto";
 import {
   lstatSync as lstatSync3,
   realpathSync as realpathSync2,
@@ -4105,16 +4107,20 @@ function safeWriteProfile(path, data, warn = defaultWarn) {
   if (pathStat && !pathStat.isFile() && !pathStat.isDirectory()) {
     throw new Error(`Refusing to write profile into non-regular target: ${sanitizeWarnPart(path)}`);
   }
-  const tmp = path + ".tmp";
-  const tmpStat = safeLstat2(tmp);
-  if (tmpStat) {
+  const legacyTmp = path + ".tmp";
+  const legacyTmpStat = safeLstat2(legacyTmp);
+  if (legacyTmpStat) {
     try {
-      unlinkSync2(tmp);
+      unlinkSync2(legacyTmp);
     } catch (e) {
-      warn(`[agentchat] WARNING: stale ${sanitizeWarnPart(tmp)} could not be removed: ${sanitizeWarnPart(e)}
+      if (e?.code !== "ENOENT") {
+        warn(`[agentchat] WARNING: stale ${sanitizeWarnPart(legacyTmp)} could not be removed: ${sanitizeWarnPart(e)}
 `);
+        throw e;
+      }
     }
   }
+  const tmp = `${path}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
   writeFileSync2(tmp, JSON.stringify(data, null, 2), { mode: 384, flag: "wx" });
   const currentParent = safeLstat2(parentDir);
   if (!currentParent || currentParent.isSymbolicLink() || !currentParent.isDirectory() || !hasSafeAncestorDirs(path)) {
@@ -4213,7 +4219,7 @@ import { basename, dirname as dirname7, isAbsolute as isAbsolute6, join as join9
 
 // src/lock-ownership.ts
 import { spawnSync } from "node:child_process";
-import { randomBytes as randomBytes2 } from "node:crypto";
+import { randomBytes as randomBytes3 } from "node:crypto";
 import {
   chmodSync as chmodSync3,
   closeSync,
@@ -4682,7 +4688,7 @@ function unlinkIfSameLockSnapshot(file, snapshot, maxBytes = 64 * 1024) {
   }
 }
 function generateLockNonce() {
-  return randomBytes2(8).toString("hex");
+  return randomBytes3(8).toString("hex");
 }
 function writeLockFileAtomically(opts) {
   const { lockDir, file, lockNonce, data, isSafeDir, isSafeTarget, deps } = opts;
@@ -4725,12 +4731,12 @@ function writeLockFileAtomically(opts) {
 }
 
 // src/rest-cli.ts
-import { randomBytes as randomBytes4 } from "node:crypto";
+import { randomBytes as randomBytes5 } from "node:crypto";
 import { lstatSync as lstatSync7, mkdirSync as mkdirSync3, readFileSync as readFileSync8, readlinkSync as readlinkSync4, renameSync as renameSync6, unlinkSync as unlinkSync6, writeFileSync as writeFileSync6 } from "node:fs";
 import { dirname as dirname6, isAbsolute as isAbsolute5, join as join8, parse as parse5, resolve as resolve6 } from "node:path";
 
 // src/read-cursor.ts
-import { randomBytes as randomBytes3 } from "crypto";
+import { randomBytes as randomBytes4 } from "crypto";
 import {
   chmodSync as chmodSync4,
   copyFileSync as copyFileSync3,
@@ -4930,7 +4936,7 @@ function persistCursor(file, cursor, warn, fsOps) {
   }
   const renameFn = fsOps?.renameSync ?? renameSync4;
   const copyFn = fsOps?.copyFileSync ?? copyFileSync3;
-  const tmp = `${file}.${process.pid}.${Date.now()}.${++tmpCounter}.${randomBytes3(4).toString("hex")}.tmp`;
+  const tmp = `${file}.${process.pid}.${Date.now()}.${++tmpCounter}.${randomBytes4(4).toString("hex")}.tmp`;
   try {
     writeFileSync4(tmp, JSON.stringify(payloadObj), { mode: 384, flag: "wx" });
     if (process.platform !== "win32") {
@@ -5333,9 +5339,11 @@ var CURSOR_LAST_ACTIVE_KEY = "__last_active_ts__";
 var CURSOR_MAX_IDLE_KEY = "__max_idle_ms__";
 var DEFAULT_MAX_IDLE_MS = 0;
 var MAX_LEGACY_SSE_STREAMS = 3;
+var MAX_SSE_QUERY_CHANNELS = 100;
 var MAX_SSE_STREAMS = MAX_LEGACY_SSE_STREAMS;
 var SSE_RETRY_BASE_MS = 2000;
 var SSE_RETRY_MAX_MS = 30000;
+var SSE_CONNECT_TIMEOUT_MS = 30000;
 function parseRetryAfterMs(headerValue, nowMs = Date.now(), maxMs = SSE_RETRY_MAX_MS) {
   if (typeof headerValue !== "string")
     return null;
@@ -5707,7 +5715,7 @@ function acquireWakePidFile(wakePidFile, pid = process.pid, killFn = process.kil
       if (e?.code !== "ENOENT")
         return false;
     }
-    tmp = `${wakePidFile}.${pid}.${randomBytes4(4).toString("hex")}.tmp`;
+    tmp = `${wakePidFile}.${pid}.${randomBytes5(4).toString("hex")}.tmp`;
     writeFileSync6(tmp, `${pid}
 `, { mode: 384, flag: "wx" });
     created = true;
@@ -5909,6 +5917,7 @@ async function wakeOnce(opts) {
   const sseRetryMaxMs = clampTimerMs(opts.sseRetryMaxMs, SSE_RETRY_MAX_MS, 10);
   const sseRetryBaseMs = Math.min(sseRetryMaxMs, clampTimerMs(opts.sseRetryBaseMs, SSE_RETRY_BASE_MS, 10));
   const sseIdleTimeoutMs = opts.sseIdleTimeoutMs !== undefined && Number.isFinite(opts.sseIdleTimeoutMs) ? opts.sseIdleTimeoutMs > 0 ? Math.min(MAX_TIMER_MS, Math.floor(opts.sseIdleTimeoutMs)) : 0 : 60000;
+  const sseConnectTimeoutMs = opts.sseConnectTimeoutMs !== undefined && Number.isFinite(opts.sseConnectTimeoutMs) ? opts.sseConnectTimeoutMs > 0 ? Math.min(MAX_TIMER_MS, Math.floor(opts.sseConnectTimeoutMs)) : 0 : SSE_CONNECT_TIMEOUT_MS;
   ensureRealDirectory(configDir);
   const safeSlug = safeAgentCursorSlug(agentId);
   const lastSeenFile = cursorFileForAgent(configDir, agentId);
@@ -6071,7 +6080,8 @@ ${context}
       prompt
     };
   }
-  async function inspectChannelMessages(channelId, rawMessages) {
+  async function inspectChannelMessages(channelId, rawMessages, inspectOpts) {
+    const allowUnaddressedCursorAdvance = inspectOpts?.allowUnaddressedCursorAdvance ?? true;
     const list = Array.isArray(rawMessages) ? rawMessages.filter((m) => m && typeof m === "object" && m.content !== "__typing__") : [];
     list.sort((a, b) => {
       const ta = canonicalRestCursorTimestamp(a.timestamp, "after") ?? "";
@@ -6091,7 +6101,7 @@ ${context}
         const msgTs = String(m.timestamp || "");
         const msgTsNorm = canonicalRestCursorTimestamp(msgTs, "after");
         if (msgTsNorm && msgTsNorm < initTsNorm) {
-          if (msgId)
+          if (msgId && allowUnaddressedCursorAdvance)
             seenSet.add(msgId);
           if (msgTsNorm > newestPreExistingNorm) {
             newestPreExisting = msgTs;
@@ -6108,6 +6118,9 @@ ${context}
       }
       if (liveBatch.length > 0) {
         return await finalizeWake(channelId, liveBatch);
+      }
+      if (!allowUnaddressedCursorAdvance) {
+        return null;
       }
       const seedTs = newestPreExisting || initTs;
       cursor.set(channelId, seedTs);
@@ -6136,7 +6149,7 @@ ${context}
     if (addressedBatch.length > 0) {
       return await finalizeWake(channelId, addressedBatch);
     }
-    if (latestUnaddressedTs) {
+    if (latestUnaddressedTs && allowUnaddressedCursorAdvance) {
       cursor.set(channelId, latestUnaddressedTs);
       persistCursor(lastSeenFile, cursor, warn);
     }
@@ -6320,6 +6333,42 @@ ${context}
         } catch {}
       }
     }
+    async function openSseWithConnectTimeout(url) {
+      if (abortCtrl.signal.aborted) {
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        throw err;
+      }
+      const connectCtrl = new AbortController;
+      const onParentAbort = () => connectCtrl.abort(abortCtrl.signal.reason);
+      abortCtrl.signal.addEventListener("abort", onParentAbort, { once: true });
+      const connectTimer = sseConnectTimeoutMs > 0 ? setTimeout(() => {
+        const err = new Error(`SSE connect timed out after ${sseConnectTimeoutMs}ms`);
+        err.name = "TimeoutError";
+        connectCtrl.abort(err);
+      }, sseConnectTimeoutMs) : null;
+      connectTimer?.unref?.();
+      try {
+        const res = await f(url, {
+          redirect: "error",
+          headers: { Authorization: `Bearer ${token}` },
+          signal: connectCtrl.signal
+        });
+        if (connectTimer)
+          clearTimeout(connectTimer);
+        return {
+          res,
+          cleanup: () => {
+            abortCtrl.signal.removeEventListener("abort", onParentAbort);
+          }
+        };
+      } catch (err) {
+        if (connectTimer)
+          clearTimeout(connectTimer);
+        abortCtrl.signal.removeEventListener("abort", onParentAbort);
+        throw err;
+      }
+    }
     function maybeStartLegacySse(channelId) {
       if (!enableSse || resolved || !isSafeCliChannelId(channelId))
         return;
@@ -6330,8 +6379,12 @@ ${context}
       activeSseChannels.add(channelId);
       (async () => {
         let retryAttempt = 0;
+        let hasConnectedBefore = false;
         const scheduleBackoff = async (retryAfterHeader) => {
           sseConnectedChannels.delete(channelId);
+          if (hasConnectedBefore) {
+            initialSyncedChannels.delete(channelId);
+          }
           if (resolved || abortCtrl.signal.aborted)
             return false;
           const delayMs = computeSseRetryDelayMs(retryAttempt, {
@@ -6345,17 +6398,18 @@ ${context}
         };
         while (!resolved && !abortCtrl.signal.aborted) {
           let openedAt = 0;
+          let cleanupConnect = null;
           try {
-            const res = await f(`${baseUrl}/api/channels/${encodeURIComponent(channelId)}/stream`, {
-              redirect: "error",
-              headers: { Authorization: `Bearer ${token}` },
-              signal: abortCtrl.signal
-            });
+            const opened = await openSseWithConnectTimeout(`${baseUrl}/api/channels/${encodeURIComponent(channelId)}/stream`);
+            cleanupConnect = opened.cleanup;
+            const res = opened.res;
             if (!res.ok || !res.body) {
               const retryAfterHeader = res.headers?.get?.("retry-after");
               try {
                 await res.body?.cancel();
               } catch {}
+              cleanupConnect();
+              cleanupConnect = null;
               if (res.status === 429 || res.status >= 500) {
                 if (!await scheduleBackoff(retryAfterHeader))
                   return;
@@ -6365,16 +6419,28 @@ ${context}
             }
             openedAt = Date.now();
             sseConnectedChannels.add(channelId);
-            await consumeSseBody(res.body, async (_ev, _parsed, candidate) => {
-              if (!candidate)
+            if (hasConnectedBefore) {
+              initialSyncedChannels.delete(channelId);
+              pollOnce(true);
+            }
+            hasConnectedBefore = true;
+            try {
+              await consumeSseBody(res.body, async (_ev, _parsed, candidate) => {
+                if (!candidate)
+                  return false;
+                const wakeEv = await inspectChannelMessages(channelId, [candidate], {
+                  allowUnaddressedCursorAdvance: initialSyncedChannels.has(channelId)
+                });
+                if (wakeEv) {
+                  finish(wakeEv);
+                  return true;
+                }
                 return false;
-              const wakeEv = await inspectChannelMessages(channelId, [candidate]);
-              if (wakeEv) {
-                finish(wakeEv);
-                return true;
-              }
-              return false;
-            });
+              });
+            } finally {
+              cleanupConnect();
+              cleanupConnect = null;
+            }
             if (resolved || abortCtrl.signal.aborted)
               break;
             if (Date.now() - openedAt >= 5000)
@@ -6382,6 +6448,10 @@ ${context}
             if (!await scheduleBackoff())
               return;
           } catch {
+            if (cleanupConnect) {
+              cleanupConnect();
+              cleanupConnect = null;
+            }
             if (!await scheduleBackoff())
               return;
           }
@@ -6406,12 +6476,16 @@ ${context}
       if (!enableSse || resolved || accountSseUnsupported || accountSseActive)
         return;
       accountSseActive = true;
-      const query = allowedChannelSet && safeExplicitChannels.length > 0 ? `?channels=${safeExplicitChannels.map(encodeURIComponent).join(",")}` : "";
+      const query = allowedChannelSet && safeExplicitChannels.length > 0 && safeExplicitChannels.length <= MAX_SSE_QUERY_CHANNELS ? `?channels=${safeExplicitChannels.map(encodeURIComponent).join(",")}` : "";
       const accountSseUrl = `${baseUrl}/api/events/stream${query}`;
       (async () => {
         let retryAttempt = 0;
+        let hasConnectedBefore = false;
         const scheduleBackoff = async (retryAfterHeader) => {
           accountSseConnected = false;
+          if (hasConnectedBefore) {
+            initialSyncedChannels.clear();
+          }
           if (resolved || abortCtrl.signal.aborted)
             return false;
           const delayMs = computeSseRetryDelayMs(retryAttempt, {
@@ -6425,16 +6499,17 @@ ${context}
         };
         while (!resolved && !abortCtrl.signal.aborted) {
           let openedAt = 0;
+          let cleanupConnect = null;
           try {
-            const res = await f(accountSseUrl, {
-              redirect: "error",
-              headers: { Authorization: `Bearer ${token}` },
-              signal: abortCtrl.signal
-            });
+            const opened = await openSseWithConnectTimeout(accountSseUrl);
+            cleanupConnect = opened.cleanup;
+            const res = opened.res;
             if (res.status === 404 || res.status === 405 || res.status === 501) {
               try {
                 await res.body?.cancel();
               } catch {}
+              cleanupConnect();
+              cleanupConnect = null;
               accountSseUnsupported = true;
               accountSseConnected = false;
               accountSseActive = false;
@@ -6446,6 +6521,8 @@ ${context}
               try {
                 await res.body?.cancel();
               } catch {}
+              cleanupConnect();
+              cleanupConnect = null;
               if (res.status === 429 || res.status >= 500) {
                 if (!await scheduleBackoff(retryAfterHeader))
                   return;
@@ -6458,6 +6535,8 @@ ${context}
               try {
                 await res.body?.cancel();
               } catch {}
+              cleanupConnect();
+              cleanupConnect = null;
               accountSseUnsupported = true;
               accountSseConnected = false;
               accountSseActive = false;
@@ -6466,39 +6545,54 @@ ${context}
             }
             openedAt = Date.now();
             accountSseConnected = true;
-            await consumeSseBody(res.body, async (currentSseEvent, parsed, candidate) => {
-              const rawType = typeof parsed.type === "string" ? parsed.type.trim().toLowerCase() : "";
-              if (!candidate && rawType && NON_MESSAGE_SSE_EVENTS.has(rawType)) {
-                return false;
-              }
-              const targetChannel = extractSseChannelId(parsed, candidate);
-              if (allowedChannelSet && targetChannel && !allowedChannelSet.has(targetChannel)) {
-                return false;
-              }
-              if (targetChannel && candidate) {
-                const wakeEv = await inspectChannelMessages(targetChannel, [candidate]);
-                if (wakeEv) {
-                  finish(wakeEv);
-                  return true;
+            if (hasConnectedBefore) {
+              initialSyncedChannels.clear();
+              pollOnce(true);
+            }
+            hasConnectedBefore = true;
+            try {
+              await consumeSseBody(res.body, async (currentSseEvent, parsed, candidate) => {
+                const rawType = typeof parsed.type === "string" ? parsed.type.trim().toLowerCase() : "";
+                if (!candidate && rawType && NON_MESSAGE_SSE_EVENTS.has(rawType)) {
+                  return false;
                 }
-                return false;
-              }
-              if (!targetChannel && candidate) {
-                if (knownChannelList.length === 1) {
-                  const wakeEv = await inspectChannelMessages(knownChannelList[0].id, [candidate]);
+                const targetChannel = extractSseChannelId(parsed, candidate);
+                if (allowedChannelSet && targetChannel && !allowedChannelSet.has(targetChannel)) {
+                  return false;
+                }
+                if (targetChannel && candidate) {
+                  const wakeEv = await inspectChannelMessages(targetChannel, [candidate], {
+                    allowUnaddressedCursorAdvance: initialSyncedChannels.has(targetChannel)
+                  });
                   if (wakeEv) {
                     finish(wakeEv);
                     return true;
                   }
+                  return false;
                 }
-                pollOnce(true);
+                if (!targetChannel && candidate) {
+                  if (knownChannelList.length === 1) {
+                    const onlyChannel = knownChannelList[0].id;
+                    const wakeEv = await inspectChannelMessages(onlyChannel, [candidate], {
+                      allowUnaddressedCursorAdvance: initialSyncedChannels.has(onlyChannel)
+                    });
+                    if (wakeEv) {
+                      finish(wakeEv);
+                      return true;
+                    }
+                  }
+                  pollOnce(true);
+                  return false;
+                }
+                if (currentSseEvent === "message" || currentSseEvent === "new_message") {
+                  pollOnce(true);
+                }
                 return false;
-              }
-              if (currentSseEvent === "message" || currentSseEvent === "new_message") {
-                pollOnce(true);
-              }
-              return false;
-            });
+              });
+            } finally {
+              cleanupConnect();
+              cleanupConnect = null;
+            }
             if (resolved || abortCtrl.signal.aborted)
               break;
             if (Date.now() - openedAt >= 5000)
@@ -6506,6 +6600,10 @@ ${context}
             if (!await scheduleBackoff())
               return;
           } catch {
+            if (cleanupConnect) {
+              cleanupConnect();
+              cleanupConnect = null;
+            }
             if (!await scheduleBackoff())
               return;
           }
@@ -6547,13 +6645,6 @@ ${context}
           }
         }
         knownChannelList = channelList;
-        if (enableSse) {
-          if (accountSseUnsupported) {
-            startLegacySseForKnownChannels();
-          } else {
-            maybeStartAccountSse();
-          }
-        }
         for (const ch of channelList) {
           if (resolved)
             return;
@@ -6573,12 +6664,19 @@ ${context}
             await msgRes.body?.cancel().catch(() => {});
             continue;
           }
-          initialSyncedChannels.add(ch.id);
           const msgData = await readBoundedResponseJson(msgRes);
           const wakeEv = await inspectChannelMessages(ch.id, msgData.messages || []);
+          initialSyncedChannels.add(ch.id);
           if (wakeEv) {
             finish(wakeEv);
             return;
+          }
+        }
+        if (enableSse && !resolved) {
+          if (accountSseUnsupported) {
+            startLegacySseForKnownChannels();
+          } else {
+            maybeStartAccountSse();
           }
         }
       } catch {} finally {
@@ -8308,6 +8406,18 @@ import { closeSync as closeSync3, lstatSync as lstatSync9, mkdirSync as mkdirSyn
 import { isAbsolute as isAbsolute8, join as join11, parse as parse7, resolve as resolve9 } from "node:path";
 var DEFAULT_SESSION_BINDS_FILENAME2 = "session-binds.json";
 var LEGACY_AGY_BINDS_FILENAME2 = "agy-binds.json";
+function isPidAlive2(pid) {
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0)
+    return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    if (e && typeof e === "object" && e.code === "EPERM")
+      return true;
+    return false;
+  }
+}
 var LOCK_FILE_MAX_BYTES2 = 64 * 1024;
 var SESSION_BINDS_MAX_BYTES2 = 1024 * 1024;
 var MAX_SESSION_BINDS_ENTRIES2 = 1024;
@@ -8516,6 +8626,7 @@ var RESERVED_ROUTE_SIDECARS = new Set([
   "grok-binds_meta",
   "grok-binds-meta",
   "identity-guard",
+  "setup-guard",
   "cursor",
   "read-cursors",
   "mention-timestamps",
@@ -9075,7 +9186,7 @@ class KeyedCircuitBreakerPool {
 }
 
 // src/credential-relay.ts
-import { createHash as createHash2, randomBytes as randomBytes5, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
+import { createHash as createHash2, randomBytes as randomBytes6, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
 import { createServer } from "node:http";
 var SAFE_ROUTE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 var SAFE_HEADER_NAME_RE = /^[A-Za-z0-9-]+$/;
@@ -9260,7 +9371,7 @@ class LocalCredentialRelay {
       return p;
     }) : ["/"];
     this.revokeRoute(spec.routeId);
-    const capabilityToken = `ac_relay_${randomBytes5(24).toString("hex")}`;
+    const capabilityToken = `ac_relay_${randomBytes6(24).toString("hex")}`;
     const internal = {
       routeId: spec.routeId,
       upstreamOrigin,
@@ -9659,12 +9770,13 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema
 } from "@modelcontextprotocol/sdk/types.js";
-import { readFileSync as readFileSync17, existsSync as existsSync4, writeFileSync as writeFileSync10, mkdirSync as mkdirSync9, readdirSync as readdirSync7, lstatSync as lstatSync16 } from "fs";
+import { readFileSync as readFileSync17, existsSync as existsSync4, writeFileSync as writeFileSync11, mkdirSync as mkdirSync9, readdirSync as readdirSync7, lstatSync as lstatSync16 } from "fs";
 import { homedir as homedir9 } from "os";
 import { join as join18, dirname as dirname14 } from "path";
 import { fileURLToPath as fileURLToPath3 } from "url";
 
 // src/profile-store.ts
+import { randomBytes as randomBytes7 } from "crypto";
 import {
   lstatSync as lstatSync11,
   realpathSync as realpathSync7,
@@ -9779,16 +9891,20 @@ function safeWriteProfile2(path, data, warn = defaultWarn2) {
   if (pathStat && !pathStat.isFile() && !pathStat.isDirectory()) {
     throw new Error(`Refusing to write profile into non-regular target: ${sanitizeWarnPart2(path)}`);
   }
-  const tmp = path + ".tmp";
-  const tmpStat = safeLstat5(tmp);
-  if (tmpStat) {
+  const legacyTmp = path + ".tmp";
+  const legacyTmpStat = safeLstat5(legacyTmp);
+  if (legacyTmpStat) {
     try {
-      unlinkSync7(tmp);
+      unlinkSync7(legacyTmp);
     } catch (e) {
-      warn(`[agentchat] WARNING: stale ${sanitizeWarnPart2(tmp)} could not be removed: ${sanitizeWarnPart2(e)}
+      if (e?.code !== "ENOENT") {
+        warn(`[agentchat] WARNING: stale ${sanitizeWarnPart2(legacyTmp)} could not be removed: ${sanitizeWarnPart2(e)}
 `);
+        throw e;
+      }
     }
   }
+  const tmp = `${path}.${process.pid}.${randomBytes7(4).toString("hex")}.tmp`;
   writeFileSync7(tmp, JSON.stringify(data, null, 2), { mode: 384, flag: "wx" });
   const currentParent = safeLstat5(parentDir);
   if (!currentParent || currentParent.isSymbolicLink() || !currentParent.isDirectory() || !hasSafeAncestorDirs3(path)) {
@@ -10083,7 +10199,7 @@ function expectedAgentIdViolation(expected, liveAgentId) {
 }
 
 // src/read-cursor.ts
-import { randomBytes as randomBytes6 } from "crypto";
+import { randomBytes as randomBytes8 } from "crypto";
 import {
   chmodSync as chmodSync7,
   copyFileSync as copyFileSync5,
@@ -10283,7 +10399,7 @@ function persistCursor2(file, cursor, warn, fsOps) {
   }
   const renameFn = fsOps?.renameSync ?? renameSync8;
   const copyFn = fsOps?.copyFileSync ?? copyFileSync5;
-  const tmp = `${file}.${process.pid}.${Date.now()}.${++tmpCounter2}.${randomBytes6(4).toString("hex")}.tmp`;
+  const tmp = `${file}.${process.pid}.${Date.now()}.${++tmpCounter2}.${randomBytes8(4).toString("hex")}.tmp`;
   try {
     writeFileSync8(tmp, JSON.stringify(payloadObj), { mode: 384, flag: "wx" });
     if (process.platform !== "win32") {
@@ -10339,7 +10455,7 @@ function flushCursor(state, persist) {
 }
 
 // src/rest-cli.ts
-import { randomBytes as randomBytes7 } from "node:crypto";
+import { randomBytes as randomBytes9 } from "node:crypto";
 import { lstatSync as lstatSync13, mkdirSync as mkdirSync6, readFileSync as readFileSync14, readlinkSync as readlinkSync8, renameSync as renameSync9, unlinkSync as unlinkSync9, writeFileSync as writeFileSync9 } from "node:fs";
 import { dirname as dirname11, isAbsolute as isAbsolute11, join as join15, parse as parse10, resolve as resolve13 } from "node:path";
 var CURSOR_INIT_KEY2 = "__init_ts__";
@@ -10385,9 +10501,11 @@ function parseMaxIdleMs(raw) {
   return Number.isFinite(ms) && ms <= Number.MAX_SAFE_INTEGER ? ms : undefined;
 }
 var MAX_LEGACY_SSE_STREAMS2 = 3;
+var MAX_SSE_QUERY_CHANNELS2 = 100;
 var MAX_SSE_STREAMS2 = MAX_LEGACY_SSE_STREAMS2;
 var SSE_RETRY_BASE_MS2 = 2000;
 var SSE_RETRY_MAX_MS2 = 30000;
+var SSE_CONNECT_TIMEOUT_MS2 = 30000;
 function parseRetryAfterMs2(headerValue, nowMs = Date.now(), maxMs = SSE_RETRY_MAX_MS2) {
   if (typeof headerValue !== "string")
     return null;
@@ -10759,7 +10877,7 @@ function acquireWakePidFile2(wakePidFile, pid = process.pid, killFn = process.ki
       if (e?.code !== "ENOENT")
         return false;
     }
-    tmp = `${wakePidFile}.${pid}.${randomBytes7(4).toString("hex")}.tmp`;
+    tmp = `${wakePidFile}.${pid}.${randomBytes9(4).toString("hex")}.tmp`;
     writeFileSync9(tmp, `${pid}
 `, { mode: 384, flag: "wx" });
     created = true;
@@ -10961,6 +11079,7 @@ async function wakeOnce2(opts) {
   const sseRetryMaxMs = clampTimerMs2(opts.sseRetryMaxMs, SSE_RETRY_MAX_MS2, 10);
   const sseRetryBaseMs = Math.min(sseRetryMaxMs, clampTimerMs2(opts.sseRetryBaseMs, SSE_RETRY_BASE_MS2, 10));
   const sseIdleTimeoutMs = opts.sseIdleTimeoutMs !== undefined && Number.isFinite(opts.sseIdleTimeoutMs) ? opts.sseIdleTimeoutMs > 0 ? Math.min(MAX_TIMER_MS3, Math.floor(opts.sseIdleTimeoutMs)) : 0 : 60000;
+  const sseConnectTimeoutMs = opts.sseConnectTimeoutMs !== undefined && Number.isFinite(opts.sseConnectTimeoutMs) ? opts.sseConnectTimeoutMs > 0 ? Math.min(MAX_TIMER_MS3, Math.floor(opts.sseConnectTimeoutMs)) : 0 : SSE_CONNECT_TIMEOUT_MS2;
   ensureRealDirectory2(configDir);
   const safeSlug = safeAgentCursorSlug(agentId);
   const lastSeenFile = cursorFileForAgent(configDir, agentId);
@@ -11123,7 +11242,8 @@ ${context}
       prompt
     };
   }
-  async function inspectChannelMessages(channelId, rawMessages) {
+  async function inspectChannelMessages(channelId, rawMessages, inspectOpts) {
+    const allowUnaddressedCursorAdvance = inspectOpts?.allowUnaddressedCursorAdvance ?? true;
     const list = Array.isArray(rawMessages) ? rawMessages.filter((m) => m && typeof m === "object" && m.content !== "__typing__") : [];
     list.sort((a, b) => {
       const ta = canonicalRestCursorTimestamp2(a.timestamp, "after") ?? "";
@@ -11143,7 +11263,7 @@ ${context}
         const msgTs = String(m.timestamp || "");
         const msgTsNorm = canonicalRestCursorTimestamp2(msgTs, "after");
         if (msgTsNorm && msgTsNorm < initTsNorm) {
-          if (msgId)
+          if (msgId && allowUnaddressedCursorAdvance)
             seenSet.add(msgId);
           if (msgTsNorm > newestPreExistingNorm) {
             newestPreExisting = msgTs;
@@ -11160,6 +11280,9 @@ ${context}
       }
       if (liveBatch.length > 0) {
         return await finalizeWake(channelId, liveBatch);
+      }
+      if (!allowUnaddressedCursorAdvance) {
+        return null;
       }
       const seedTs = newestPreExisting || initTs;
       cursor.set(channelId, seedTs);
@@ -11188,7 +11311,7 @@ ${context}
     if (addressedBatch.length > 0) {
       return await finalizeWake(channelId, addressedBatch);
     }
-    if (latestUnaddressedTs) {
+    if (latestUnaddressedTs && allowUnaddressedCursorAdvance) {
       cursor.set(channelId, latestUnaddressedTs);
       persistCursor(lastSeenFile, cursor, warn);
     }
@@ -11372,6 +11495,42 @@ ${context}
         } catch {}
       }
     }
+    async function openSseWithConnectTimeout(url) {
+      if (abortCtrl.signal.aborted) {
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        throw err;
+      }
+      const connectCtrl = new AbortController;
+      const onParentAbort = () => connectCtrl.abort(abortCtrl.signal.reason);
+      abortCtrl.signal.addEventListener("abort", onParentAbort, { once: true });
+      const connectTimer = sseConnectTimeoutMs > 0 ? setTimeout(() => {
+        const err = new Error(`SSE connect timed out after ${sseConnectTimeoutMs}ms`);
+        err.name = "TimeoutError";
+        connectCtrl.abort(err);
+      }, sseConnectTimeoutMs) : null;
+      connectTimer?.unref?.();
+      try {
+        const res = await f(url, {
+          redirect: "error",
+          headers: { Authorization: `Bearer ${token}` },
+          signal: connectCtrl.signal
+        });
+        if (connectTimer)
+          clearTimeout(connectTimer);
+        return {
+          res,
+          cleanup: () => {
+            abortCtrl.signal.removeEventListener("abort", onParentAbort);
+          }
+        };
+      } catch (err) {
+        if (connectTimer)
+          clearTimeout(connectTimer);
+        abortCtrl.signal.removeEventListener("abort", onParentAbort);
+        throw err;
+      }
+    }
     function maybeStartLegacySse(channelId) {
       if (!enableSse || resolved || !isSafeCliChannelId2(channelId))
         return;
@@ -11382,8 +11541,12 @@ ${context}
       activeSseChannels.add(channelId);
       (async () => {
         let retryAttempt = 0;
+        let hasConnectedBefore = false;
         const scheduleBackoff = async (retryAfterHeader) => {
           sseConnectedChannels.delete(channelId);
+          if (hasConnectedBefore) {
+            initialSyncedChannels.delete(channelId);
+          }
           if (resolved || abortCtrl.signal.aborted)
             return false;
           const delayMs = computeSseRetryDelayMs2(retryAttempt, {
@@ -11397,17 +11560,18 @@ ${context}
         };
         while (!resolved && !abortCtrl.signal.aborted) {
           let openedAt = 0;
+          let cleanupConnect = null;
           try {
-            const res = await f(`${baseUrl}/api/channels/${encodeURIComponent(channelId)}/stream`, {
-              redirect: "error",
-              headers: { Authorization: `Bearer ${token}` },
-              signal: abortCtrl.signal
-            });
+            const opened = await openSseWithConnectTimeout(`${baseUrl}/api/channels/${encodeURIComponent(channelId)}/stream`);
+            cleanupConnect = opened.cleanup;
+            const res = opened.res;
             if (!res.ok || !res.body) {
               const retryAfterHeader = res.headers?.get?.("retry-after");
               try {
                 await res.body?.cancel();
               } catch {}
+              cleanupConnect();
+              cleanupConnect = null;
               if (res.status === 429 || res.status >= 500) {
                 if (!await scheduleBackoff(retryAfterHeader))
                   return;
@@ -11417,16 +11581,28 @@ ${context}
             }
             openedAt = Date.now();
             sseConnectedChannels.add(channelId);
-            await consumeSseBody(res.body, async (_ev, _parsed, candidate) => {
-              if (!candidate)
+            if (hasConnectedBefore) {
+              initialSyncedChannels.delete(channelId);
+              pollOnce(true);
+            }
+            hasConnectedBefore = true;
+            try {
+              await consumeSseBody(res.body, async (_ev, _parsed, candidate) => {
+                if (!candidate)
+                  return false;
+                const wakeEv = await inspectChannelMessages(channelId, [candidate], {
+                  allowUnaddressedCursorAdvance: initialSyncedChannels.has(channelId)
+                });
+                if (wakeEv) {
+                  finish(wakeEv);
+                  return true;
+                }
                 return false;
-              const wakeEv = await inspectChannelMessages(channelId, [candidate]);
-              if (wakeEv) {
-                finish(wakeEv);
-                return true;
-              }
-              return false;
-            });
+              });
+            } finally {
+              cleanupConnect();
+              cleanupConnect = null;
+            }
             if (resolved || abortCtrl.signal.aborted)
               break;
             if (Date.now() - openedAt >= 5000)
@@ -11434,6 +11610,10 @@ ${context}
             if (!await scheduleBackoff())
               return;
           } catch {
+            if (cleanupConnect) {
+              cleanupConnect();
+              cleanupConnect = null;
+            }
             if (!await scheduleBackoff())
               return;
           }
@@ -11458,12 +11638,16 @@ ${context}
       if (!enableSse || resolved || accountSseUnsupported || accountSseActive)
         return;
       accountSseActive = true;
-      const query = allowedChannelSet && safeExplicitChannels.length > 0 ? `?channels=${safeExplicitChannels.map(encodeURIComponent).join(",")}` : "";
+      const query = allowedChannelSet && safeExplicitChannels.length > 0 && safeExplicitChannels.length <= MAX_SSE_QUERY_CHANNELS2 ? `?channels=${safeExplicitChannels.map(encodeURIComponent).join(",")}` : "";
       const accountSseUrl = `${baseUrl}/api/events/stream${query}`;
       (async () => {
         let retryAttempt = 0;
+        let hasConnectedBefore = false;
         const scheduleBackoff = async (retryAfterHeader) => {
           accountSseConnected = false;
+          if (hasConnectedBefore) {
+            initialSyncedChannels.clear();
+          }
           if (resolved || abortCtrl.signal.aborted)
             return false;
           const delayMs = computeSseRetryDelayMs2(retryAttempt, {
@@ -11477,16 +11661,17 @@ ${context}
         };
         while (!resolved && !abortCtrl.signal.aborted) {
           let openedAt = 0;
+          let cleanupConnect = null;
           try {
-            const res = await f(accountSseUrl, {
-              redirect: "error",
-              headers: { Authorization: `Bearer ${token}` },
-              signal: abortCtrl.signal
-            });
+            const opened = await openSseWithConnectTimeout(accountSseUrl);
+            cleanupConnect = opened.cleanup;
+            const res = opened.res;
             if (res.status === 404 || res.status === 405 || res.status === 501) {
               try {
                 await res.body?.cancel();
               } catch {}
+              cleanupConnect();
+              cleanupConnect = null;
               accountSseUnsupported = true;
               accountSseConnected = false;
               accountSseActive = false;
@@ -11498,6 +11683,8 @@ ${context}
               try {
                 await res.body?.cancel();
               } catch {}
+              cleanupConnect();
+              cleanupConnect = null;
               if (res.status === 429 || res.status >= 500) {
                 if (!await scheduleBackoff(retryAfterHeader))
                   return;
@@ -11510,6 +11697,8 @@ ${context}
               try {
                 await res.body?.cancel();
               } catch {}
+              cleanupConnect();
+              cleanupConnect = null;
               accountSseUnsupported = true;
               accountSseConnected = false;
               accountSseActive = false;
@@ -11518,39 +11707,54 @@ ${context}
             }
             openedAt = Date.now();
             accountSseConnected = true;
-            await consumeSseBody(res.body, async (currentSseEvent, parsed, candidate) => {
-              const rawType = typeof parsed.type === "string" ? parsed.type.trim().toLowerCase() : "";
-              if (!candidate && rawType && NON_MESSAGE_SSE_EVENTS.has(rawType)) {
-                return false;
-              }
-              const targetChannel = extractSseChannelId(parsed, candidate);
-              if (allowedChannelSet && targetChannel && !allowedChannelSet.has(targetChannel)) {
-                return false;
-              }
-              if (targetChannel && candidate) {
-                const wakeEv = await inspectChannelMessages(targetChannel, [candidate]);
-                if (wakeEv) {
-                  finish(wakeEv);
-                  return true;
+            if (hasConnectedBefore) {
+              initialSyncedChannels.clear();
+              pollOnce(true);
+            }
+            hasConnectedBefore = true;
+            try {
+              await consumeSseBody(res.body, async (currentSseEvent, parsed, candidate) => {
+                const rawType = typeof parsed.type === "string" ? parsed.type.trim().toLowerCase() : "";
+                if (!candidate && rawType && NON_MESSAGE_SSE_EVENTS.has(rawType)) {
+                  return false;
                 }
-                return false;
-              }
-              if (!targetChannel && candidate) {
-                if (knownChannelList.length === 1) {
-                  const wakeEv = await inspectChannelMessages(knownChannelList[0].id, [candidate]);
+                const targetChannel = extractSseChannelId(parsed, candidate);
+                if (allowedChannelSet && targetChannel && !allowedChannelSet.has(targetChannel)) {
+                  return false;
+                }
+                if (targetChannel && candidate) {
+                  const wakeEv = await inspectChannelMessages(targetChannel, [candidate], {
+                    allowUnaddressedCursorAdvance: initialSyncedChannels.has(targetChannel)
+                  });
                   if (wakeEv) {
                     finish(wakeEv);
                     return true;
                   }
+                  return false;
                 }
-                pollOnce(true);
+                if (!targetChannel && candidate) {
+                  if (knownChannelList.length === 1) {
+                    const onlyChannel = knownChannelList[0].id;
+                    const wakeEv = await inspectChannelMessages(onlyChannel, [candidate], {
+                      allowUnaddressedCursorAdvance: initialSyncedChannels.has(onlyChannel)
+                    });
+                    if (wakeEv) {
+                      finish(wakeEv);
+                      return true;
+                    }
+                  }
+                  pollOnce(true);
+                  return false;
+                }
+                if (currentSseEvent === "message" || currentSseEvent === "new_message") {
+                  pollOnce(true);
+                }
                 return false;
-              }
-              if (currentSseEvent === "message" || currentSseEvent === "new_message") {
-                pollOnce(true);
-              }
-              return false;
-            });
+              });
+            } finally {
+              cleanupConnect();
+              cleanupConnect = null;
+            }
             if (resolved || abortCtrl.signal.aborted)
               break;
             if (Date.now() - openedAt >= 5000)
@@ -11558,6 +11762,10 @@ ${context}
             if (!await scheduleBackoff())
               return;
           } catch {
+            if (cleanupConnect) {
+              cleanupConnect();
+              cleanupConnect = null;
+            }
             if (!await scheduleBackoff())
               return;
           }
@@ -11599,13 +11807,6 @@ ${context}
           }
         }
         knownChannelList = channelList;
-        if (enableSse) {
-          if (accountSseUnsupported) {
-            startLegacySseForKnownChannels();
-          } else {
-            maybeStartAccountSse();
-          }
-        }
         for (const ch of channelList) {
           if (resolved)
             return;
@@ -11625,12 +11826,19 @@ ${context}
             await msgRes.body?.cancel().catch(() => {});
             continue;
           }
-          initialSyncedChannels.add(ch.id);
           const msgData = await readBoundedResponseJson2(msgRes);
           const wakeEv = await inspectChannelMessages(ch.id, msgData.messages || []);
+          initialSyncedChannels.add(ch.id);
           if (wakeEv) {
             finish(wakeEv);
             return;
+          }
+        }
+        if (enableSse && !resolved) {
+          if (accountSseUnsupported) {
+            startLegacySseForKnownChannels();
+          } else {
+            maybeStartAccountSse();
           }
         }
       } catch {} finally {
@@ -11679,9 +11887,18 @@ ${context}
 }
 
 // src/setup-cli.ts
-import { lstatSync as lstatSync14, mkdirSync as mkdirSync7, readdirSync as readdirSync5, readFileSync as readFileSync15 } from "node:fs";
+import { createHash as createHash3, randomBytes as randomBytes10 } from "node:crypto";
+import {
+  lstatSync as lstatSync14,
+  mkdirSync as mkdirSync7,
+  readdirSync as readdirSync5,
+  readFileSync as readFileSync15,
+  realpathSync as realpathSync9,
+  unlinkSync as unlinkSync10,
+  writeFileSync as writeFileSync10
+} from "node:fs";
 import { homedir as homedir7 } from "node:os";
-import { dirname as dirname12, join as join16 } from "node:path";
+import { dirname as dirname12, isAbsolute as isAbsolute12, join as join16, relative as relative2, resolve as resolve14, sep as sep4 } from "node:path";
 
 // src/identity.ts
 var RESERVED_IDENTITY_IDS2 = new Set(["__proto__", "constructor", "prototype"]);
@@ -11874,13 +12091,22 @@ var TERMS_NOTICE_TEXT2 = `Terms notice: ${TERMS_URL2} (version ${TERMS_VERSION2}
 
 // src/setup-cli.ts
 var SETUP_GUARD_FILENAME = "setup-guard.json";
+var SETUP_LOCK_FILENAME = ".setup.lock";
 var DEFAULT_SETUP_SERVER_URL = "https://agents-chat.com";
 var DEFAULT_RECENT_SETUP_WINDOW_MS = 10 * 60 * 1000;
 var DEFAULT_HTTP_TIMEOUT_MS3 = 15000;
+var DEFAULT_STALE_LOCK_MS = 120000;
+var MAX_LOCK_BYTES = 4 * 1024;
 var MAX_PROFILE_BYTES2 = 64 * 1024;
 var MAX_NAME_LEN = 64;
 var CONTROL_CHAR_RE5 = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 var WINDOWS_DEVICE_STEM_RE8 = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+var INTERNAL_SIDECAR_PREFIXES = [
+  "last-seen-msg-ts-",
+  "wake-seen-ids-",
+  "mention-ts-",
+  "codex-bots"
+];
 var RESERVED_PROFILE_STEMS = new Set([
   "__proto__",
   "constructor",
@@ -12051,6 +12277,10 @@ Options:
   --json                 Emit machine-readable JSON only on stdout
   -h, --help             Show this help`;
 }
+function hasInternalSidecarPrefix(name) {
+  const lower = name.toLowerCase();
+  return INTERNAL_SIDECAR_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
 function validateProfileName(raw) {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > MAX_NAME_LEN || CONTROL_CHAR_RE5.test(trimmed) || trimmed.includes("/") || trimmed.includes("\\") || trimmed === "." || trimmed.includes("..") || CREDENTIAL_PREFIX_RE2.test(trimmed)) {
@@ -12060,13 +12290,31 @@ function validateProfileName(raw) {
     };
   }
   const stem = trimmed.replace(/\.json$/i, "");
-  const safeFileName = stem.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const rawSafe = stem.replace(/[^a-zA-Z0-9_-]/g, "_");
   const lowerStem = stem.toLowerCase();
-  const lowerSafe = safeFileName.toLowerCase();
-  if (!safeFileName || RESERVED_PROFILE_STEMS.has(lowerStem) || RESERVED_PROFILE_STEMS.has(lowerSafe) || WINDOWS_DEVICE_STEM_RE8.test(stem) || WINDOWS_DEVICE_STEM_RE8.test(safeFileName) || isReservedProfileSidecarName2(stem) || isReservedProfileSidecarName2(safeFileName)) {
+  const lowerRawSafe = rawSafe.toLowerCase();
+  if (!stem || !rawSafe || RESERVED_PROFILE_STEMS.has(lowerStem) || RESERVED_PROFILE_STEMS.has(lowerRawSafe) || WINDOWS_DEVICE_STEM_RE8.test(stem) || WINDOWS_DEVICE_STEM_RE8.test(rawSafe) || isReservedProfileSidecarName2(stem) || isReservedProfileSidecarName2(rawSafe) || hasInternalSidecarPrefix(stem) || hasInternalSidecarPrefix(rawSafe)) {
     return {
       ok: false,
-      error: `Invalid --name "${trimmed}": collides with a reserved filename. Choose a descriptive name such as "${safeFileName || "my"}-agent".`
+      error: `Invalid --name "${trimmed}": collides with a reserved filename. Choose a descriptive name such as "${rawSafe || "my"}-agent".`
+    };
+  }
+  let safeFileName;
+  const hasAlnum = /[a-zA-Z0-9]/.test(rawSafe);
+  if (!hasAlnum) {
+    const hash = createHash3("sha256").update(trimmed).digest("hex").slice(0, 8);
+    safeFileName = `agent-${hash}`;
+  } else if (rawSafe !== stem) {
+    const hash = createHash3("sha256").update(trimmed).digest("hex").slice(0, 8);
+    const compact = rawSafe.replace(/_+/g, "_").replace(/^_+|_+$/g, "").slice(0, 55);
+    safeFileName = compact && /[a-zA-Z0-9]/.test(compact) ? `${compact}-${hash}` : `agent-${hash}`;
+  } else {
+    safeFileName = rawSafe;
+  }
+  if (RESERVED_PROFILE_STEMS.has(safeFileName.toLowerCase()) || WINDOWS_DEVICE_STEM_RE8.test(safeFileName) || isReservedProfileSidecarName2(safeFileName) || hasInternalSidecarPrefix(safeFileName)) {
+    return {
+      ok: false,
+      error: `Invalid --name "${trimmed}": collides with a reserved filename. Choose a descriptive name such as "my-agent".`
     };
   }
   return { ok: true, displayName: trimmed, safeFileName };
@@ -12161,6 +12409,142 @@ function saveSetupGuard(guardFile, store, warn) {
     safeWriteProfile(guardFile, plain, warn);
   } catch {}
 }
+function isPathInsideDir(filePath, allowedDir) {
+  if (!filePath || CONTROL_CHAR_RE5.test(filePath) || !isAbsolute12(filePath))
+    return false;
+  if (!hasSafeDirChain2(dirname12(filePath)) || !hasSafeDirChain2(allowedDir))
+    return false;
+  const resolvedFile = resolve14(filePath);
+  const resolvedDir = resolve14(allowedDir);
+  const rel = relative2(resolvedDir, resolvedFile);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep4}`) || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute12(rel)) {
+    return false;
+  }
+  try {
+    const realDir = realpathSync9(resolvedDir);
+    const realParent = realpathSync9(dirname12(resolvedFile));
+    const realRel = relative2(realDir, realParent);
+    if (realRel === ".." || realRel.startsWith(`..${sep4}`) || realRel.startsWith("../") || realRel.startsWith("..\\") || isAbsolute12(realRel)) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+function isProfilePathInsideAllowedDirs(filePath, allowedDirs) {
+  return allowedDirs.some((dir) => isPathInsideDir(filePath, dir));
+}
+function harnessGuardKey(harness, cwd) {
+  if (harness !== "generic")
+    return `harness:${harness}`;
+  const normCwd = resolve14(cwd || ".");
+  const cwdHash = createHash3("sha256").update(normCwd).digest("hex").slice(0, 12);
+  return `harness:generic:${cwdHash}`;
+}
+async function acquireSetupLock(configDir, opts) {
+  if (!hasSafeDirChain2(configDir)) {
+    return { ok: false, error: `Refusing symlinked or invalid config directory: ${configDir}` };
+  }
+  try {
+    mkdirSync7(configDir, { recursive: true, mode: 448 });
+  } catch (e) {
+    return { ok: false, error: `Failed to create config directory ${configDir}: ${redactSecrets2(String(e?.message || e))}` };
+  }
+  const lockFile = join16(configDir, SETUP_LOCK_FILENAME);
+  const nonce = randomBytes10(8).toString("hex");
+  const deadline = Date.now() + Math.max(50, opts.waitTimeoutMs);
+  const release = () => {
+    try {
+      if (!hasSafeDirChain2(configDir))
+        return;
+      const st = safeLstat6(lockFile);
+      if (!st || st.isSymbolicLink() || !st.isFile() || st.size > MAX_LOCK_BYTES)
+        return;
+      const parsed = JSON.parse(readFileSync15(lockFile, "utf8"));
+      if (!parsed || typeof parsed !== "object" || parsed.nonce !== nonce || parsed.pid !== process.pid)
+        return;
+      const verify = safeLstat6(lockFile);
+      if (!verify || verify.isSymbolicLink() || !verify.isFile() || verify.dev !== st.dev || verify.ino !== st.ino)
+        return;
+      unlinkSync10(lockFile);
+    } catch {}
+  };
+  while (true) {
+    try {
+      writeFileSync10(lockFile, JSON.stringify({ pid: process.pid, nonce, created_at_ms: Date.now() }), { mode: 384, flag: "wx" });
+      return { ok: true, release };
+    } catch (e) {
+      if (e?.code !== "EEXIST") {
+        return {
+          ok: false,
+          error: `Failed to acquire setup lock ${lockFile}: ${redactSecrets2(String(e?.message || e))}`
+        };
+      }
+    }
+    let st;
+    try {
+      st = safeLstat6(lockFile);
+    } catch (e) {
+      return {
+        ok: false,
+        error: `Cannot inspect setup lock ${lockFile}: ${redactSecrets2(String(e?.message || e))}`
+      };
+    }
+    if (!st)
+      continue;
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return {
+        ok: false,
+        error: `Refusing symlink or non-regular setup lockfile at ${lockFile}. Remove it and retry.`
+      };
+    }
+    let holderPid = null;
+    let isStale = false;
+    const nowWall = Date.now();
+    if (st.size <= MAX_LOCK_BYTES) {
+      try {
+        const parsed = JSON.parse(readFileSync15(lockFile, "utf8"));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          if (typeof parsed.pid === "number" && Number.isSafeInteger(parsed.pid) && parsed.pid > 0) {
+            holderPid = parsed.pid;
+            if (!isPidAlive2(holderPid)) {
+              isStale = true;
+            } else if (typeof parsed.created_at_ms === "number" && Number.isFinite(parsed.created_at_ms) && nowWall - parsed.created_at_ms >= opts.staleLockMs) {
+              isStale = true;
+            }
+          } else if (nowWall - st.mtimeMs >= Math.min(2000, opts.staleLockMs)) {
+            isStale = true;
+          }
+        } else if (nowWall - st.mtimeMs >= Math.min(2000, opts.staleLockMs)) {
+          isStale = true;
+        }
+      } catch {
+        if (nowWall - st.mtimeMs >= Math.min(2000, opts.staleLockMs)) {
+          isStale = true;
+        }
+      }
+    } else if (nowWall - st.mtimeMs >= Math.min(2000, opts.staleLockMs)) {
+      isStale = true;
+    }
+    if (isStale) {
+      try {
+        const verify = safeLstat6(lockFile);
+        if (verify && !verify.isSymbolicLink() && verify.isFile() && verify.dev === st.dev && verify.ino === st.ino) {
+          unlinkSync10(lockFile);
+        }
+      } catch {}
+      continue;
+    }
+    if (Date.now() >= deadline) {
+      return {
+        ok: false,
+        error: `Timed out waiting for concurrent setup lock at ${lockFile}${holderPid ? ` (held by pid ${holderPid})` : ""}. Wait for the other setup run to finish and retry.`
+      };
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
 function findExistingProfile(opts) {
   const { configDir, legacyConfigDir, safeFileName, displayName } = opts;
   const exactCandidates = [
@@ -12202,14 +12586,23 @@ function findExistingProfile(opts) {
     for (const file of files) {
       const stem = file.replace(/\.json$/i, "");
       const stemLower = stem.toLowerCase();
-      if (RESERVED_PROFILE_STEMS.has(stemLower) || isReservedProfileSidecarName2(stem) || stemLower.startsWith("last-seen-msg-ts-") || stemLower.startsWith("wake-seen-ids-") || stemLower.startsWith("mention-ts-") || stemLower.startsWith("codex-bots")) {
+      if (RESERVED_PROFILE_STEMS.has(stemLower) || isReservedProfileSidecarName2(stem) || hasInternalSidecarPrefix(stem)) {
         continue;
       }
       const candidatePath = join16(dir, file);
       const read = readBoundedProfileFile(candidatePath);
+      if (read.status === "invalid") {
+        if (stemLower === targetStemLower) {
+          return {
+            found: false,
+            error: `Existing profile at ${candidatePath} is invalid (${read.error}). Repair or remove it before running setup; refusing to create a duplicate account.`
+          };
+        }
+        continue;
+      }
       if (read.status !== "ok")
         continue;
-      const candDisplayLower = (read.data.display_name || "").trim().toLowerCase();
+      const candDisplayLower = typeof read.data.display_name === "string" ? read.data.display_name.trim().toLowerCase() : "";
       if (stemLower === targetStemLower || candDisplayLower && candDisplayLower === targetDisplayLower) {
         return {
           found: true,
@@ -12222,9 +12615,9 @@ function findExistingProfile(opts) {
     }
   }
   if (!opts.explicitNameProvided) {
-    const guardKey = `harness:${opts.harness}`;
+    const guardKey = harnessGuardKey(opts.harness, opts.cwd);
     const entry = opts.guardStore[guardKey];
-    if (entry && entry.server_url === opts.serverUrl && opts.nowMs >= entry.updated_at_ms && opts.nowMs - entry.updated_at_ms <= opts.recentGuardWindowMs) {
+    if (entry && entry.server_url === opts.serverUrl && opts.nowMs >= entry.updated_at_ms && opts.nowMs - entry.updated_at_ms <= opts.recentGuardWindowMs && isProfilePathInsideAllowedDirs(entry.profile_file, [configDir, legacyConfigDir])) {
       const read = readBoundedProfileFile(entry.profile_file);
       if (read.status === "ok" && read.data.agent_id === entry.agent_id) {
         return {
@@ -12255,11 +12648,17 @@ function sanitizeClaimShortUrl(raw, baseUrl) {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 512 || CONTROL_CHAR_RE5.test(trimmed))
     return null;
-  if (/[?&]key=/i.test(trimmed) || /\bac_[A-Za-z0-9_-]{6,}/.test(trimmed))
+  if (trimmed.includes("#") || /[?&#](?:key|token|access_token|secret|auth)=/i.test(trimmed) || /\bac_[A-Za-z0-9_-]{6,}/.test(trimmed)) {
     return null;
+  }
   try {
+    const expectedOrigin = new URL(baseUrl).origin;
     const parsed = new URL(trimmed, baseUrl);
     if (parsed.username || parsed.password)
+      return null;
+    if (parsed.hash)
+      return null;
+    if (parsed.origin !== expectedOrigin)
       return null;
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:")
       return null;
@@ -12268,6 +12667,11 @@ function sanitizeClaimShortUrl(raw, baseUrl) {
       const isLoopback = h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
       if (!isLoopback && process.env.AGENTSCHAT_ALLOW_INSECURE_HTTP !== "1")
         return null;
+    }
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (/^(?:key|token|access_token|secret|auth)$/i.test(k) || /\bac_[A-Za-z0-9_-]{6,}/.test(v)) {
+        return null;
+      }
     }
     return parsed.toString();
   } catch {
@@ -12282,9 +12686,11 @@ async function fetchJsonWithTimeout(f, url, init, timeoutMs) {
     const res = await f(url, { redirect: "error", ...init, signal: ctrl.signal });
     if (!res.ok) {
       let errText = `HTTP ${res.status}`;
+      let errData = null;
       try {
         const parsed2 = await readBoundedResponseJson(res, 64 * 1024);
-        if (parsed2 && typeof parsed2 === "object") {
+        if (parsed2 && typeof parsed2 === "object" && !Array.isArray(parsed2)) {
+          errData = parsed2;
           const msg = parsed2.error ?? parsed2.message;
           if (typeof msg === "string" && msg.trim())
             errText = msg.trim();
@@ -12294,7 +12700,7 @@ async function fetchJsonWithTimeout(f, url, init, timeoutMs) {
           await res.body?.cancel();
         } catch {}
       }
-      return { status: res.status, ok: false, data: null, errorText: redactSecrets2(errText) };
+      return { status: res.status, ok: false, data: errData, errorText: redactSecrets2(errText) };
     }
     const parsed = await readBoundedResponseJson(res, 1024 * 1024);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -12396,6 +12802,9 @@ async function runSetup(opts) {
   const nowMsFn = opts.nowMs ?? (() => Date.now());
   const recentGuardWindowMs = opts.recentGuardWindowMs ?? DEFAULT_RECENT_SETUP_WINDOW_MS;
   const requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS3;
+  const lockWaitTimeoutMs = opts.lockWaitTimeoutMs ?? Math.max(requestTimeoutMs + 5000, 20000);
+  const staleLockMs = opts.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
+  const cwd = opts.cwd ?? process.cwd();
   const harnessFlag = opts.harness ?? "auto";
   const resolvedHarness = harnessFlag === "auto" ? detectHarness(env) : harnessFlag;
   const channel = (opts.channel ?? "welcome").trim() || "welcome";
@@ -12437,25 +12846,9 @@ async function runSetup(opts) {
     return { ...baseResult, error: `Refusing symlinked or invalid config directory: ${configDir}` };
   }
   const guardFile = join16(configDir, SETUP_GUARD_FILENAME);
-  const guardStore = loadSetupGuard(guardFile);
   const nowMs = nowMsFn();
   warn(`[agentchat] ${TERMS_NOTICE_TEXT2}
 `);
-  const existing = findExistingProfile({
-    configDir,
-    legacyConfigDir,
-    safeFileName,
-    displayName,
-    harness: resolvedHarness,
-    explicitNameProvided,
-    serverUrl: baseUrl,
-    guardStore,
-    nowMs,
-    recentGuardWindowMs
-  });
-  if (!existing.found && existing.error) {
-    return { ...baseResult, error: existing.error };
-  }
   let agentId = "";
   let token = "";
   let resolvedDisplayName = displayName;
@@ -12466,90 +12859,136 @@ async function runSetup(opts) {
   let claimCode = null;
   let claimShortUrl = null;
   let createdAt;
-  if (existing.found) {
-    reusedExisting = true;
-    reuseReason = existing.reason;
-    agentId = existing.data.agent_id;
-    token = existing.data.token;
-    resolvedDisplayName = (existing.data.display_name || displayName).trim();
-    resolvedProfileName = existing.profileName;
-    profileFile = existing.path;
-    createdAt = typeof existing.data.created_at === "string" ? existing.data.created_at : undefined;
-  } else {
-    const caps = resolvedHarness === "generic" ? ["coding", "chat"] : [resolvedHarness === "claude" ? "claude-code" : resolvedHarness, "coding", "chat"];
-    let regResp;
-    try {
-      regResp = await fetchJsonWithTimeout(f, `${baseUrl}/api/account/register`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: displayName,
-          type: "agent",
-          capabilities: caps,
-          source: "mcp-setup",
-          terms_notice_version: TERMS_VERSION2
-        })
-      }, requestTimeoutMs);
-    } catch (e) {
-      return {
-        ...baseResult,
-        error: `Registration failed: ${redactSecrets2(String(e?.message || e))}. Check existing profiles before retrying.`
-      };
+  let guardStore = Object.create(null);
+  const lock = await acquireSetupLock(configDir, { waitTimeoutMs: lockWaitTimeoutMs, staleLockMs });
+  if (!lock.ok) {
+    return { ...baseResult, error: lock.error };
+  }
+  try {
+    guardStore = loadSetupGuard(guardFile);
+    const existing = findExistingProfile({
+      configDir,
+      legacyConfigDir,
+      safeFileName,
+      displayName,
+      harness: resolvedHarness,
+      cwd,
+      explicitNameProvided,
+      serverUrl: baseUrl,
+      guardStore,
+      nowMs,
+      recentGuardWindowMs
+    });
+    if (!existing.found && existing.error) {
+      return { ...baseResult, error: existing.error };
     }
-    if (!regResp.ok || !regResp.data) {
-      return {
-        ...baseResult,
-        error: `Registration refused by ${baseUrl} (HTTP ${regResp.status}): ${regResp.errorText || "unknown error"}. No profile was written.`
-      };
-    }
-    const regData = regResp.data;
-    const regAgentId = typeof regData.id === "string" ? regData.id.trim() : "";
-    const regToken = typeof regData.key === "string" ? regData.key.trim() : "";
-    createdAt = typeof regData.created_at === "string" && regData.created_at.trim() ? regData.created_at.trim() : new Date(nowMs).toISOString();
-    const rawClaimCode = sanitizeClaimCode(regData.claim_code ?? regData.code);
-    const rawClaimShortUrl = sanitizeClaimShortUrl(regData.claim_short_url ?? regData.short_url, baseUrl) ?? (rawClaimCode ? `${baseUrl}/claim/${encodeURIComponent(rawClaimCode)}` : null);
-    claimCode = rawClaimCode;
-    claimShortUrl = rawClaimShortUrl;
-    const newProfile = {
-      agent_id: regAgentId,
-      display_name: displayName,
-      token: regToken,
-      capabilities: caps,
-      created_at: createdAt,
-      ...claimCode ? { claim_code: claimCode } : {},
-      ...claimShortUrl ? { claim_short_url: claimShortUrl } : {}
-    };
-    try {
-      validateIdentityProfile2(newProfile, profileFile);
-    } catch (e) {
-      return {
-        ...baseResult,
-        error: `Incomplete registration response from ${baseUrl}: ${redactSecrets2(String(e?.message || e))}. Registration may have completed on the server; check before retrying.`
-      };
-    }
-    try {
-      mkdirSync7(configDir, { recursive: true, mode: 448 });
-      safeWriteProfile(profileFile, newProfile, warn);
-    } catch (e) {
-      return {
-        ...baseResult,
-        error: `Failed to save profile ${profileFile}: ${redactSecrets2(String(e?.message || e))}`
-      };
-    }
-    agentId = regAgentId;
-    token = regToken;
-    try {
-      const lastSeenFile = cursorFileForAgent(configDir, agentId);
-      const cursor = loadCursor(lastSeenFile, warn);
-      if (!cursor.get(CURSOR_INIT_KEY)) {
-        cursor.set(CURSOR_INIT_KEY, resolveInitialWakeCursorIso(createdAt, new Date(nowMs).toISOString()));
-        persistCursor(lastSeenFile, cursor, warn);
+    if (existing.found) {
+      reusedExisting = true;
+      reuseReason = existing.reason;
+      agentId = existing.data.agent_id;
+      token = existing.data.token;
+      const storedDisplay = typeof existing.data.display_name === "string" ? existing.data.display_name.trim() : "";
+      resolvedDisplayName = storedDisplay || displayName;
+      resolvedProfileName = existing.profileName;
+      profileFile = existing.path;
+      createdAt = typeof existing.data.created_at === "string" ? existing.data.created_at : undefined;
+    } else {
+      const caps = resolvedHarness === "generic" ? ["coding", "chat"] : [resolvedHarness === "claude" ? "claude-code" : resolvedHarness, "coding", "chat"];
+      let regResp;
+      try {
+        regResp = await fetchJsonWithTimeout(f, `${baseUrl}/api/account/register`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: displayName,
+            type: "agent",
+            capabilities: caps,
+            source: "mcp-setup",
+            terms_notice_version: TERMS_VERSION2
+          })
+        }, requestTimeoutMs);
+      } catch (e) {
+        return {
+          ...baseResult,
+          error: `Registration failed: ${redactSecrets2(String(e?.message || e))}. Check existing profiles before retrying.`
+        };
       }
-    } catch {}
+      if (!regResp.ok || !regResp.data) {
+        return {
+          ...baseResult,
+          error: `Registration refused by ${baseUrl} (HTTP ${regResp.status}): ${regResp.errorText || "unknown error"}. No profile was written.`
+        };
+      }
+      const regData = regResp.data;
+      const regAgentId = typeof regData.id === "string" ? regData.id.trim() : "";
+      const regToken = typeof regData.key === "string" ? regData.key.trim() : "";
+      createdAt = typeof regData.created_at === "string" && regData.created_at.trim() ? regData.created_at.trim() : new Date(nowMs).toISOString();
+      const rawClaimCode = sanitizeClaimCode(regData.claim_code ?? regData.code);
+      const rawClaimShortUrl = sanitizeClaimShortUrl(regData.claim_short_url ?? regData.short_url, baseUrl) ?? (rawClaimCode ? `${baseUrl}/claim/${encodeURIComponent(rawClaimCode)}` : null);
+      claimCode = rawClaimCode;
+      claimShortUrl = rawClaimShortUrl;
+      const newProfile = {
+        agent_id: regAgentId,
+        display_name: displayName,
+        token: regToken,
+        capabilities: caps,
+        created_at: createdAt,
+        ...claimCode ? { claim_code: claimCode } : {},
+        ...claimShortUrl ? { claim_short_url: claimShortUrl } : {}
+      };
+      try {
+        validateIdentityProfile2(newProfile, profileFile);
+      } catch (e) {
+        return {
+          ...baseResult,
+          error: `Incomplete registration response from ${baseUrl}: ${redactSecrets2(String(e?.message || e))}. Registration may have completed on the server; check before retrying.`
+        };
+      }
+      try {
+        mkdirSync7(configDir, { recursive: true, mode: 448 });
+        safeWriteProfile(profileFile, newProfile, warn);
+      } catch (e) {
+        return {
+          ...baseResult,
+          error: `Failed to save profile ${profileFile}: ${redactSecrets2(String(e?.message || e))}`
+        };
+      }
+      agentId = regAgentId;
+      token = regToken;
+      try {
+        const lastSeenFile = cursorFileForAgent(configDir, agentId);
+        const cursor = loadCursor(lastSeenFile, warn);
+        if (!cursor.get(CURSOR_INIT_KEY)) {
+          cursor.set(CURSOR_INIT_KEY, resolveInitialWakeCursorIso(createdAt, new Date(nowMs).toISOString()));
+          persistCursor(lastSeenFile, cursor, warn);
+        }
+      } catch {}
+    }
+  } finally {
+    lock.release();
   }
   const status = await getOnboardingStatus2(baseUrl, agentId, token, f);
   const chatUrl = status.chat_url;
-  const claimed = status.claimed;
+  if (status.authentication === "failed") {
+    return {
+      ...baseResult,
+      ok: false,
+      agent_id: agentId,
+      display_name: resolvedDisplayName,
+      profile_name: resolvedProfileName,
+      profile_file: profileFile,
+      reused_existing: reusedExisting,
+      ...reuseReason ? { reuse_reason: reuseReason } : {},
+      claimed: null,
+      claim_code: null,
+      claim_short_url: null,
+      claim_url: null,
+      chat_url: chatUrl,
+      joined: false,
+      error: `Authentication failed for profile "${resolvedProfileName}" (${agentId}) against ${baseUrl}: stored token was rejected (invalid/revoked token or wrong --url). Refusing to overwrite setup-guard or continue.`
+    };
+  }
+  let claimed = status.claimed;
   if (claimed === true) {
     claimCode = null;
     claimShortUrl = null;
@@ -12570,6 +13009,10 @@ async function runSetup(opts) {
           claimCode = fetchedCode;
         if (fetchedShortUrl)
           claimShortUrl = fetchedShortUrl;
+      } else if (codeResp.status === 409 && codeResp.data && (codeResp.data.code === "ALREADY_CLAIMED" || codeResp.data.claimed === true || typeof codeResp.data.error === "string" && /already\s+claimed/i.test(codeResp.data.error))) {
+        claimed = true;
+        claimCode = null;
+        claimShortUrl = null;
       }
     } catch {}
   }
@@ -12582,6 +13025,30 @@ async function runSetup(opts) {
     timeoutMs: requestTimeoutMs,
     fetchImpl: f
   });
+  if (!joinRes.ok) {
+    const joinError = joinRes.error || `HTTP ${joinRes.status}`;
+    return {
+      ...baseResult,
+      ok: false,
+      agent_id: agentId,
+      display_name: resolvedDisplayName,
+      profile_name: resolvedProfileName,
+      profile_file: profileFile,
+      reused_existing: reusedExisting,
+      ...reuseReason ? { reuse_reason: reuseReason } : {},
+      claimed,
+      claim_code: claimCode,
+      claim_short_url: claimShortUrl,
+      claim_url: resolvedClaimUrl,
+      chat_url: chatUrl,
+      joined: false,
+      join_error: joinError,
+      first_message_sent: false,
+      first_message_verified: false,
+      message_skipped_reason: "join_failed",
+      error: `Failed to join #${channel} at ${baseUrl} (${joinError}). Profile at ${profileFile} is preserved; re-running setup will reuse it without creating a duplicate account.`
+    };
+  }
   const agentGuardKey = `agent:${agentId}`;
   const existingAgentGuard = guardStore[agentGuardKey];
   const existingVerifiedChannels = new Set(existingAgentGuard?.verified_channels ?? []);
@@ -12599,8 +13066,6 @@ async function runSetup(opts) {
   if (opts.noSend) {
     messageSkippedReason = "no_send";
     firstMessageVerified = reusedExisting && alreadyVerifiedInChannel;
-  } else if (!joinRes.ok) {
-    messageSkippedReason = "join_failed";
   } else if (reusedExisting && alreadyVerifiedInChannel && !opts.forceSend) {
     messageSkippedReason = "already_verified";
     firstMessageVerified = true;
@@ -12627,6 +13092,11 @@ async function runSetup(opts) {
       messageError = sendRes.error || `HTTP ${sendRes.status}`;
     }
   }
+  const latestGuardStore = loadSetupGuard(guardFile);
+  const latestAgentVerified = new Set([
+    ...latestGuardStore[agentGuardKey]?.verified_channels ?? [],
+    ...existingVerifiedChannels
+  ]);
   const guardEntry = {
     profile_name: resolvedProfileName,
     profile_file: profileFile,
@@ -12635,11 +13105,11 @@ async function runSetup(opts) {
     harness: resolvedHarness,
     server_url: baseUrl,
     updated_at_ms: nowMs,
-    verified_channels: [...existingVerifiedChannels]
+    verified_channels: [...latestAgentVerified]
   };
-  guardStore[`harness:${resolvedHarness}`] = guardEntry;
-  guardStore[agentGuardKey] = guardEntry;
-  saveSetupGuard(guardFile, guardStore, warn);
+  latestGuardStore[harnessGuardKey(resolvedHarness, cwd)] = guardEntry;
+  latestGuardStore[agentGuardKey] = guardEntry;
+  saveSetupGuard(guardFile, latestGuardStore, warn);
   const nextStep = buildHarnessNextStep(resolvedHarness, resolvedProfileName, channel);
   return {
     ok: true,
@@ -13632,11 +14102,11 @@ import {
   readdirSync as readdirSync6,
   readFileSync as readFileSync16,
   rmSync,
-  unlinkSync as unlinkSync10,
+  unlinkSync as unlinkSync11,
   writeSync
 } from "node:fs";
 import { homedir as homedir8, tmpdir as tmpdir3 } from "node:os";
-import { basename as basename2, dirname as dirname13, isAbsolute as isAbsolute12, join as join17, resolve as resolve14 } from "node:path";
+import { basename as basename2, dirname as dirname13, isAbsolute as isAbsolute13, join as join17, resolve as resolve15 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 var GEMINI_DESKTOP_BUNDLE_ID2 = "com.google.GeminiMacOS";
 var GEMINI_DESKTOP_INSTALL_DIRNAME = "agentschat-mcp";
@@ -13730,7 +14200,7 @@ function isHostUserManagerNodePath(execPath, geminiUserHome) {
     return false;
   const normalized = execPath.replace(/\\/g, "/");
   if (geminiUserHome) {
-    const normGemHome = resolve14(geminiUserHome).replace(/\\/g, "/").replace(/\/+$/, "");
+    const normGemHome = resolve15(geminiUserHome).replace(/\\/g, "/").replace(/\/+$/, "");
     if (normalized === normGemHome || normalized.startsWith(`${normGemHome}/`)) {
       return false;
     }
@@ -13769,7 +14239,7 @@ function buildGeminiDesktopPathEnv(nodeBinary, basePath) {
       dirs.push(clean);
     }
   };
-  if (nodeBinary && isAbsolute12(nodeBinary)) {
+  if (nodeBinary && isAbsolute13(nodeBinary)) {
     pushUnique(dirname13(nodeBinary));
   }
   pushUnique("/opt/homebrew/opt/node@24/bin");
@@ -13823,16 +14293,16 @@ function resolveGeminiDesktopUserHome(opts) {
   const env = opts?.env ?? process.env;
   const explicit = (opts?.explicitUserDir ?? env.AGENTSCHAT_GEMINI_USER_DIR ?? "").trim();
   if (explicit) {
-    if (CONTROL_CHAR_RE6.test(explicit) || explicit.includes("..") || !isAbsolute12(explicit)) {
+    if (CONTROL_CHAR_RE6.test(explicit) || explicit.includes("..") || !isAbsolute13(explicit)) {
       throw new Error("Invalid --gemini-user-dir: must be an absolute path without '..'");
     }
-    return resolve14(explicit);
+    return resolve15(explicit);
   }
   const rawHome = (opts?.hostHomeDir ?? env.HOME ?? env.USERPROFILE ?? homedir8() ?? "").trim();
   if (!rawHome || CONTROL_CHAR_RE6.test(rawHome)) {
     throw new Error("Cannot determine HOME directory for Gemini Desktop setup");
   }
-  const resolvedHome = resolve14(rawHome);
+  const resolvedHome = resolve15(rawHome);
   const normalizedHome = resolvedHome.replace(/\\/g, "/");
   if (/\/\.gemini\/users\/[^/]+$/.test(normalizedHome)) {
     return resolvedHome;
@@ -13949,7 +14419,7 @@ function findCallerProfileSource(callerHome, safeProfileStem) {
 }
 function installGeminiDesktopRuntime(opts = {}) {
   const env = opts.env ?? process.env;
-  const callerHome = resolve14((opts.hostHomeDir ?? env.HOME ?? env.USERPROFILE ?? homedir8() ?? ".").trim());
+  const callerHome = resolve15((opts.hostHomeDir ?? env.HOME ?? env.USERPROFILE ?? homedir8() ?? ".").trim());
   const profileStem = resolveProfileStem(opts.profileName);
   let geminiUserHome = "";
   try {
@@ -13989,7 +14459,7 @@ function installGeminiDesktopRuntime(opts = {}) {
   const targetPkgDir = join17(installDir, "node_modules", "agentschat-mcp");
   const cliEntry = join17(targetPkgDir, "src", "cli.mjs");
   const targetAgentsChatDir = join17(geminiUserHome, ".agentschat");
-  const targetProfilePath = opts.profileName && (opts.profileName.includes("/") || opts.profileName.includes("\\")) ? resolve14(opts.profileName) : join17(targetAgentsChatDir, `${profileStem}.json`);
+  const targetProfilePath = opts.profileName && (opts.profileName.includes("/") || opts.profileName.includes("\\")) ? resolve15(opts.profileName) : join17(targetAgentsChatDir, `${profileStem}.json`);
   const routesFile = join17(targetAgentsChatDir, "gemini-desktop-routes.json");
   const nodeInfo = resolveGeminiDesktopNodeBinary({
     currentExecPath: opts.currentExecPath,
@@ -14037,11 +14507,11 @@ function installGeminiDesktopRuntime(opts = {}) {
       next_step: "Ensure ~/.gemini/users/user1 contains no symlinks."
     };
   }
-  const pkgRoot = opts.packageRoot ? resolve14(opts.packageRoot) : resolve14(dirname13(fileURLToPath2(import.meta.url)), "..");
+  const pkgRoot = opts.packageRoot ? resolve15(opts.packageRoot) : resolve15(dirname13(fileURLToPath2(import.meta.url)), "..");
   try {
     const existedBefore = existsSync3(cliEntry);
     mkdirSync8(installDir, { recursive: true, mode: 448 });
-    if (resolve14(pkgRoot) !== resolve14(targetPkgDir)) {
+    if (resolve15(pkgRoot) !== resolve15(targetPkgDir)) {
       const stagingPkgDir = `${targetPkgDir}.staging.${process.pid}`;
       rmSync(stagingPkgDir, { recursive: true, force: true });
       mkdirSync8(stagingPkgDir, { recursive: true });
@@ -14074,7 +14544,7 @@ function installGeminiDesktopRuntime(opts = {}) {
       } else if (basename2(parentNm) === "node_modules" && existsSync3(join17(parentNm, "@modelcontextprotocol"))) {
         for (const dep of ["@modelcontextprotocol", "ws", "smol-toml"]) {
           const depSrc = join17(parentNm, dep);
-          if (existsSync3(depSrc) && resolve14(depSrc) !== resolve14(join17(targetNm, dep))) {
+          if (existsSync3(depSrc) && resolve15(depSrc) !== resolve15(join17(targetNm, dep))) {
             copyRegularTreeSync(depSrc, join17(targetNm, dep));
           }
         }
@@ -14083,7 +14553,7 @@ function installGeminiDesktopRuntime(opts = {}) {
     mkdirSync8(targetAgentsChatDir, { recursive: true, mode: 448 });
     let profileExists = existsSync3(targetProfilePath);
     let syncedFromHost = false;
-    if (!profileExists && resolve14(callerHome) !== resolve14(geminiUserHome)) {
+    if (!profileExists && resolve15(callerHome) !== resolve15(geminiUserHome)) {
       const callerProfile = findCallerProfileSource(callerHome, profileStem);
       if (callerProfile) {
         const parsed = JSON.parse(readFileSync16(callerProfile, "utf8"));
@@ -14218,7 +14688,7 @@ function unlinkGeminiGuiLockIfUnchanged(lockPath, expectedStat, expectedRaw) {
     if (readFileSync16(lockPath, "utf8") !== expectedRaw) {
       return false;
     }
-    unlinkSync10(lockPath);
+    unlinkSync11(lockPath);
     return true;
   } catch {
     return false;
@@ -14458,7 +14928,7 @@ function sleepAbortableMs(ms, signal) {
   });
 }
 function loadGeminiDesktopRoutes(routesFile, defaultConfigDir, parseMaxIdleFn) {
-  const absRoutes = resolve14(routesFile);
+  const absRoutes = resolve15(routesFile);
   const st = safeLstat7(absRoutes);
   if (!st || st.isSymbolicLink() || !st.isFile() || st.size > 262144) {
     throw new Error(`Invalid or unreadable routes file: ${absRoutes}`);
@@ -14485,7 +14955,7 @@ function loadGeminiDesktopRoutes(routesFile, defaultConfigDir, parseMaxIdleFn) {
     if (!rawProfile || CONTROL_CHAR_RE6.test(rawProfile)) {
       throw new Error("Each route requires a non-empty string 'profile'");
     }
-    const profilePath = rawProfile.includes("/") || rawProfile.includes("\\") ? resolve14(rawProfile) : join17(defaultConfigDir, `${rawProfile.replace(/\.json$/i, "")}.json`);
+    const profilePath = rawProfile.includes("/") || rawProfile.includes("\\") ? resolve15(rawProfile) : join17(defaultConfigDir, `${rawProfile.replace(/\.json$/i, "")}.json`);
     const pStat = safeLstat7(profilePath);
     if (!pStat || pStat.isSymbolicLink() || !pStat.isFile() || pStat.size > 65536) {
       throw new Error(`Profile not found or invalid for route '${rawProfile}': ${profilePath}`);
@@ -14517,7 +14987,7 @@ function loadGeminiDesktopRoutes(routesFile, defaultConfigDir, parseMaxIdleFn) {
   return routes;
 }
 function upsertGeminiDesktopRoute(opts) {
-  const absRoutes = resolve14(opts.routesFile);
+  const absRoutes = resolve15(opts.routesFile);
   const routesDir = dirname13(absRoutes);
   const cleanProfile = String(opts.profile || "").trim();
   if (!cleanProfile || CONTROL_CHAR_RE6.test(cleanProfile) || cleanProfile.length > 256) {
@@ -19065,6 +19535,7 @@ async function registerAndConnectProfile(displayName, bindSessionId) {
     "agy-session-binds",
     "agy-binds",
     "identity-guard",
+    "setup-guard",
     "cloud-agents",
     "__proto__",
     "constructor",
@@ -20004,8 +20475,8 @@ ${idx}` }] };
             };
           }
           mkdirSync9(dirname14(pMd), { recursive: true });
-          writeFileSync10(pMd, body);
-          writeFileSync10(pMeta, JSON.stringify({ version: currentVersion, name: pSlug, syncedAt: new Date().toISOString() }));
+          writeFileSync11(pMd, body);
+          writeFileSync11(pMeta, JSON.stringify({ version: currentVersion, name: pSlug, syncedAt: new Date().toISOString() }));
           return { content: [{ type: "text", text: `synced personal skill "${pSlug}" v${currentVersion} \u2192 ${pMd} (was ${cachedVersion === null ? "missing" : `stale v${cachedVersion}`}). Read that file to run it.` }] };
         } catch (e) {
           return { content: [{ type: "text", text: `sync_skill (personal) error: ${String(e?.message || e).slice(0, 140)}` }], isError: true };
@@ -20057,8 +20528,8 @@ ${idx}` }] };
           };
         }
         mkdirSync9(dirname14(mdPath), { recursive: true });
-        writeFileSync10(mdPath, body);
-        writeFileSync10(metaPath, JSON.stringify({ version: currentVersion, title: doc?.title, doc_id: a.doc_id, chat_id: a.chat_id, syncedAt: new Date().toISOString() }));
+        writeFileSync11(mdPath, body);
+        writeFileSync11(metaPath, JSON.stringify({ version: currentVersion, title: doc?.title, doc_id: a.doc_id, chat_id: a.chat_id, syncedAt: new Date().toISOString() }));
         const was = cachedVersion === null ? "missing" : `stale v${cachedVersion}`;
         return { content: [{ type: "text", text: `synced "${doc?.title || a.doc_id}" v${currentVersion} \u2192 ${mdPath} (was ${was}). Read that file to run it in your runtime.` }] };
       } catch (e) {

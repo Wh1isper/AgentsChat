@@ -49,7 +49,7 @@ const MAX_CONFIG_BYTES = 1_048_576;
 export function reservedProfileStem(selector: string): boolean {
   const stem = selector.replace(/\.json$/i, "").toLowerCase();
   return RESERVED_OBJECT_STEMS.has(stem) || WINDOWS_DEVICE_STEM_RE.test(stem) || [
-    "grok-binds", "session-binds", "agy-binds",
+    "grok-binds", "session-binds", "agy-binds", "identity-guard", "setup-guard",
     "cursor", "read-cursors", "wake-pids", "config", "codex-bots",
   ].includes(stem);
 }

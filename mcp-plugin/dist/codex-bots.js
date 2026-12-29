@@ -1011,6 +1011,8 @@ function reservedProfileStem(selector) {
     "grok-binds",
     "session-binds",
     "agy-binds",
+    "identity-guard",
+    "setup-guard",
     "cursor",
     "read-cursors",
     "wake-pids",
