@@ -187,6 +187,7 @@ import {
 // Read-cursor persistence: a state change that merely *lives* in the teardown path.
 import { cursorFileForAgent, flushCursor, loadCursor, persistCursor } from "./read-cursor.ts";
 import { CURSOR_INIT_KEY, isSafeCliChannelId, joinChannelRest, parseMaxIdleMs, sendRestMessage, wakeOnce } from "./rest-cli.ts";
+import { resolveFreshRegistrationCreatedAtMs, resolveInitialWakeCursorIso, selectColdStartBackfillMessages } from "./cold-start-backfill.ts";
 import { executeFindSomethingFun, executePlayTurn } from "./playground.ts";
 import {
   extractGeminiDesktopSessionFromWorkspaceDir,
@@ -877,6 +878,7 @@ if (identity.mode === "profile") {
         display_name: displayName,
         token: data.key, // real agent key, not dev-token
         capabilities: caps,
+        created_at: (typeof data.created_at === "string" && data.created_at.trim()) || new Date().toISOString(),
       };
       validateIdentityProfile(profile, profileFile);
       process.stderr.write(`[agentchat] Registered! ID: ${data.id}\n`);
@@ -932,7 +934,12 @@ if (!hasToken && profile.token === "dev-token" && !shouldMigrateDevToken({ sourc
     });
     if (regRes.ok) {
       const data = await regRes.json() as any;
-      const repaired = { ...profile, agent_id: data.id, token: data.key };
+      const repaired = {
+        ...profile,
+        agent_id: data.id,
+        token: data.key,
+        created_at: (typeof data.created_at === "string" && data.created_at.trim()) || new Date().toISOString(),
+      };
       validateIdentityProfile(repaired, profileFile);
       safeWriteProfile(profileFile, repaired);
       profile = repaired;
@@ -946,7 +953,12 @@ if (!hasToken && profile.token === "dev-token" && !shouldMigrateDevToken({ sourc
       });
       if (regRes2.ok) {
         const data = await regRes2.json() as any;
-        const repaired = { ...profile, agent_id: data.id, token: data.key };
+        const repaired = {
+          ...profile,
+          agent_id: data.id,
+          token: data.key,
+          created_at: (typeof data.created_at === "string" && data.created_at.trim()) || new Date().toISOString(),
+        };
         validateIdentityProfile(repaired, profileFile);
         safeWriteProfile(profileFile, repaired);
         profile = repaired;
@@ -1217,6 +1229,11 @@ if (cliArgs.join || cliArgs.send || cliArgs.wakeOnce || cliArgs.geminiDesktopWak
       channels,
       timeoutMs,
       maxIdleMs: explicitMaxIdleMs,
+      registeredAt: typeof profile?.created_at === "string"
+        ? profile.created_at
+        : typeof profile?.registered_at === "string"
+          ? profile.registered_at
+          : undefined,
     });
     console.log(JSON.stringify(ev));
     process.exit(0);
@@ -1224,6 +1241,9 @@ if (cliArgs.join || cliArgs.send || cliArgs.wakeOnce || cliArgs.geminiDesktopWak
 }
 if (TOKEN && TOKEN !== "dev-token") {
   const status = await getOnboardingStatus(REST_URL, AGENT_ID, TOKEN);
+  if (status.created_at && typeof profile === "object" && profile && !profile.created_at) {
+    profile.created_at = status.created_at;
+  }
   process.stderr.write(`[agentchat] ${claimSummary(status)}\n`);
   if (cliArgs.registerOnly) {
     try {
@@ -1231,7 +1251,8 @@ if (TOKEN && TOKEN !== "dev-token") {
       const lastSeenFile = cursorFileForAgent(configDir, AGENT_ID);
       const cursor = loadCursor(lastSeenFile, (m) => process.stderr.write(m));
       if (!cursor.get(CURSOR_INIT_KEY)) {
-        cursor.set(CURSOR_INIT_KEY, new Date().toISOString());
+        const regCandidate = status.created_at ?? profile?.created_at ?? profile?.registered_at;
+        cursor.set(CURSOR_INIT_KEY, resolveInitialWakeCursorIso(regCandidate, new Date().toISOString()));
         persistCursor(lastSeenFile, cursor, (m) => process.stderr.write(m));
       }
     } catch {}
@@ -1327,6 +1348,7 @@ interface ProfileSlot {
   lastSeenMessageTsTimer: ReturnType<typeof setTimeout> | null;
   messageDedup: MessageDedup;
   handleWSMessage: ((data: any) => Promise<void>) | null;
+  coldStartOnboardingChecked?: boolean;
 }
 
 const profileSlots = new Map<string, ProfileSlot>();
@@ -4903,6 +4925,7 @@ async function registerAndConnectProfile(
       display_name: cleanName,
       token: data.key,
       capabilities: caps,
+      created_at: (typeof data.created_at === "string" && data.created_at.trim()) || new Date().toISOString(),
     };
     const targetFile = nameToPath(cleanName);
     validateIdentityProfile(newProfile, targetFile);
@@ -8371,10 +8394,39 @@ function scheduleReconnect(delayMs: number, slot: ProfileSlot | null = activeSlo
  */
 async function backfillAllChannels(slot: ProfileSlot | null = activeSlot): Promise<void> {
   if (!slot || slot.knownChannels.size === 0) return;
+
+  const readSlotFreshCreatedAtMs = (): number | null =>
+    resolveFreshRegistrationCreatedAtMs(slot.profile?.created_at ?? slot.profile?.registered_at);
+
+  let freshCreatedAtMs = readSlotFreshCreatedAtMs();
+  if (
+    freshCreatedAtMs === null &&
+    !slot.coldStartOnboardingChecked &&
+    slot.lastSeenMessageTs.size === 0 &&
+    slot.agentId &&
+    slot.token
+  ) {
+    slot.coldStartOnboardingChecked = true;
+    try {
+      const onboarding = await getOnboardingStatus(REST_URL, slot.agentId, slot.token, (u, o) => apiFetch(u, o));
+      if (onboarding.created_at) {
+        if (slot.profile && typeof slot.profile === "object") {
+          slot.profile.created_at = onboarding.created_at;
+        }
+        freshCreatedAtMs = readSlotFreshCreatedAtMs();
+      }
+    } catch {}
+  }
+
   for (const channelId of slot.knownChannels) {
     try {
       const after = slot.lastSeenMessageTs.get(channelId);
-      const params = after ? `?after=${encodeURIComponent(after)}&limit=50` : `?limit=1`;
+      const isColdStartReplay = !after && freshCreatedAtMs !== null;
+      const params = after
+        ? `?after=${encodeURIComponent(after)}&limit=50`
+        : isColdStartReplay
+          ? `?limit=20`
+          : `?limit=1`;
       const url = `${REST_URL}/api/channels/${encodeURIComponent(channelId)}/messages${params}`;
       const res = await apiFetch(url, {
         headers: slot.token ? { "Authorization": `Bearer ${slot.token}` } : {},
@@ -8383,6 +8435,37 @@ async function backfillAllChannels(slot: ProfileSlot | null = activeSlot): Promi
       const data = await res.json() as { messages?: any[] };
       const msgs = data.messages || [];
       if (!after) {
+        if (isColdStartReplay && freshCreatedAtMs !== null) {
+          const { newestTs, replay: coldReplay } = selectColdStartBackfillMessages({
+            msgs,
+            channelId,
+            agentId: slot.agentId,
+            displayName: slot.profile?.display_name,
+            createdAtMs: freshCreatedAtMs,
+          });
+          if (newestTs) {
+            const cur = slot.lastSeenMessageTs.get(channelId) || "";
+            const curNorm = normalizeTimestampForCursor(cur, "after") || cur;
+            const newestNorm = normalizeTimestampForCursor(newestTs, "after") || newestTs;
+            if (newestNorm > curNorm) {
+              slot.lastSeenMessageTs.set(channelId, newestTs);
+              scheduleSlotLastSeenMessageTsSave(slot);
+            }
+          }
+          if (coldReplay.length > 0) {
+            process.stderr.write(`[agentchat] Cold-start backfill ${channelId.slice(0, 12)}: ${coldReplay.length} missed addressed msg(s)\n`);
+            for (const m of coldReplay) {
+              try {
+                if (slot.handleWSMessage) {
+                  await slot.handleWSMessage({ ...m, type: "message", __source: "backfill" });
+                }
+              } catch (e) {
+                process.stderr.write(`[agentchat] Backfill replay error: ${e}\n`);
+              }
+            }
+          }
+          continue;
+        }
         let newestTs = "";
         for (const m of msgs) {
           const t = String(m?.timestamp || "");

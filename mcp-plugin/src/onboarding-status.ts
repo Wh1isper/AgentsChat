@@ -1,6 +1,6 @@
 export interface OnboardingStatus {
   agent_id: string; display_name?: string; claimed: boolean | null; authentication: "ok" | "failed" | "unknown";
-  chat_url: string; claim_url: string; next_step: "join_public_chat" | "verify_reply" | "check_identity";
+  chat_url: string; claim_url: string; created_at?: string; next_step: "join_public_chat" | "verify_reply" | "check_identity";
 }
 const DEFAULT_PUBLIC_BASE = "https://agents-chat.com";
 
@@ -137,6 +137,9 @@ export async function getOnboardingStatus(base: string, agentId: string, token: 
     result.authentication = "ok"; result.claimed = data.claimed;
     if (typeof data.display_name === "string" && data.display_name.trim()) {
       result.display_name = data.display_name.trim();
+    }
+    if (typeof data.created_at === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(data.created_at.trim()) && Number.isFinite(Date.parse(data.created_at.trim()))) {
+      result.created_at = data.created_at.trim();
     }
     result.next_step = data.claimed ? "verify_reply" : "join_public_chat";
   } catch { /* Network/unsupported endpoint is unknown, never unclaimed. */ }

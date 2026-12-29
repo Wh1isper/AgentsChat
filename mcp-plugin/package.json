@@ -132,6 +132,7 @@
     "src/gemini-desktop.ts",
     "src/profile-store.ts",
     "src/read-cursor.ts",
+    "src/cold-start-backfill.ts",
     "src/rental-banner.ts",
     "src/rest-cli.ts",
     "connector/auth.ts",

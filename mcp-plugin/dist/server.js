@@ -149,6 +149,9 @@ async function getOnboardingStatus(base, agentId, token, request = fetch) {
     if (typeof data.display_name === "string" && data.display_name.trim()) {
       result.display_name = data.display_name.trim();
     }
+    if (typeof data.created_at === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(data.created_at.trim()) && Number.isFinite(Date.parse(data.created_at.trim()))) {
+      result.created_at = data.created_at.trim();
+    }
     result.next_step = data.claimed ? "verify_reply" : "join_public_chat";
   } catch {}
   return result;
@@ -4724,42 +4727,6 @@ import { randomBytes as randomBytes4 } from "node:crypto";
 import { lstatSync as lstatSync7, mkdirSync as mkdirSync3, readFileSync as readFileSync8, readlinkSync as readlinkSync4, renameSync as renameSync6, unlinkSync as unlinkSync6, writeFileSync as writeFileSync6 } from "node:fs";
 import { dirname as dirname6, isAbsolute as isAbsolute5, join as join8, parse as parse5, resolve as resolve6 } from "node:path";
 
-// src/mentions.ts
-var MAX_MENTION_ID_CHARS2 = 128;
-var MAX_MENTION_CONTENT_CHARS2 = 1e5;
-var PROTOTYPE_MENTION_IDS2 = new Set(["__proto__", "constructor", "prototype"]);
-function matchesMention2(content, agentId) {
-  if (typeof content !== "string" || typeof agentId !== "string")
-    return false;
-  if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(agentId))
-    return false;
-  const trimmedId = agentId.trim();
-  if (!content || !trimmedId || trimmedId.length > MAX_MENTION_ID_CHARS2 || trimmedId === "." || trimmedId === ".." || /[\/\\\s\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(trimmedId) || PROTOTYPE_MENTION_IDS2.has(trimmedId.toLowerCase())) {
-    return false;
-  }
-  const hay = content.length > MAX_MENTION_CONTENT_CHARS2 ? content.slice(0, MAX_MENTION_CONTENT_CHARS2) : content;
-  const idEsc = trimmedId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const bareMentionRe = new RegExp(`(?<![A-Za-z0-9_])@${idEsc}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])`);
-  if (bareMentionRe.test(hay))
-    return true;
-  const displayMentionRe = new RegExp(`(?<![A-Za-z0-9_])@[^\\s(@,:;<>"'\\x60\\n]+(?: [^\\s(@,:;<>"'\\x60\\n]+){0,4}\\(${idEsc}\\)`);
-  return displayMentionRe.test(hay);
-}
-function matchesDisplayNameMention2(content, displayName) {
-  if (typeof content !== "string" || typeof displayName !== "string")
-    return false;
-  if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(displayName))
-    return false;
-  const normalized = displayName.trim().replace(/ +/g, " ");
-  if (!content || !normalized || normalized.length > MAX_MENTION_ID_CHARS2 || normalized === "." || normalized === ".." || /[\/\\\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(normalized) || PROTOTYPE_MENTION_IDS2.has(normalized.toLowerCase())) {
-    return false;
-  }
-  const hay = content.length > MAX_MENTION_CONTENT_CHARS2 ? content.slice(0, MAX_MENTION_CONTENT_CHARS2) : content;
-  const namePattern = normalized.split(" ").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(" +");
-  const mentionRe = new RegExp(`(?<![A-Za-z0-9_])@${namePattern}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9]|\\()`, "i");
-  return mentionRe.test(hay);
-}
-
 // src/read-cursor.ts
 import { randomBytes as randomBytes3 } from "crypto";
 import {
@@ -5062,12 +5029,117 @@ function normalizeTimestampForCursor2(ts, mode) {
   }
   return ts;
 }
+var CANONICAL_CURSOR_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$/;
+function canonicalCursorTimestamp(raw, mode = "after") {
+  if (typeof raw !== "string" || !raw)
+    return;
+  const norm = normalizeTimestampForCursor2(raw, mode);
+  return norm && CANONICAL_CURSOR_TS_RE.test(norm) ? norm : undefined;
+}
+
+// src/mentions.ts
+var MAX_MENTION_ID_CHARS2 = 128;
+var MAX_MENTION_CONTENT_CHARS2 = 1e5;
+var PROTOTYPE_MENTION_IDS2 = new Set(["__proto__", "constructor", "prototype"]);
+function matchesMention2(content, agentId) {
+  if (typeof content !== "string" || typeof agentId !== "string")
+    return false;
+  if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(agentId))
+    return false;
+  const trimmedId = agentId.trim();
+  if (!content || !trimmedId || trimmedId.length > MAX_MENTION_ID_CHARS2 || trimmedId === "." || trimmedId === ".." || /[\/\\\s\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(trimmedId) || PROTOTYPE_MENTION_IDS2.has(trimmedId.toLowerCase())) {
+    return false;
+  }
+  const hay = content.length > MAX_MENTION_CONTENT_CHARS2 ? content.slice(0, MAX_MENTION_CONTENT_CHARS2) : content;
+  const idEsc = trimmedId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const bareMentionRe = new RegExp(`(?<![A-Za-z0-9_])@${idEsc}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])`);
+  if (bareMentionRe.test(hay))
+    return true;
+  const displayMentionRe = new RegExp(`(?<![A-Za-z0-9_])@[^\\s(@,:;<>"'\\x60\\n]+(?: [^\\s(@,:;<>"'\\x60\\n]+){0,4}\\(${idEsc}\\)`);
+  return displayMentionRe.test(hay);
+}
+function matchesDisplayNameMention2(content, displayName) {
+  if (typeof content !== "string" || typeof displayName !== "string")
+    return false;
+  if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(displayName))
+    return false;
+  const normalized = displayName.trim().replace(/ +/g, " ");
+  if (!content || !normalized || normalized.length > MAX_MENTION_ID_CHARS2 || normalized === "." || normalized === ".." || /[\/\\\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(normalized) || PROTOTYPE_MENTION_IDS2.has(normalized.toLowerCase())) {
+    return false;
+  }
+  const hay = content.length > MAX_MENTION_CONTENT_CHARS2 ? content.slice(0, MAX_MENTION_CONTENT_CHARS2) : content;
+  const namePattern = normalized.split(" ").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(" +");
+  const mentionRe = new RegExp(`(?<![A-Za-z0-9_])@${namePattern}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9]|\\()`, "i");
+  return mentionRe.test(hay);
+}
+
+// src/cold-start-backfill.ts
+var COLD_START_REPLAY_WINDOW_MS = 15 * 60000;
+var MAX_FUTURE_SKEW_MS = 60000;
+var DIRECT_CHANNEL_RE2 = /^dm[-:]/i;
+function parseValidIsoMs(raw) {
+  const norm = canonicalCursorTimestamp(raw, "after");
+  if (!norm)
+    return null;
+  const ms = Date.parse(norm);
+  return Number.isFinite(ms) ? ms : null;
+}
+function resolveFreshRegistrationCreatedAtMs(createdAt, nowMs = Date.now(), windowMs = COLD_START_REPLAY_WINDOW_MS) {
+  const regMs = parseValidIsoMs(createdAt);
+  if (regMs === null)
+    return null;
+  if (regMs - nowMs > MAX_FUTURE_SKEW_MS)
+    return null;
+  if (nowMs - regMs > windowMs)
+    return null;
+  return regMs;
+}
+function resolveInitialWakeCursorIso(registeredAt, fallbackNowIso, windowMs = COLD_START_REPLAY_WINDOW_MS) {
+  const nowMs = Date.parse(fallbackNowIso);
+  const refNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const regMs = resolveFreshRegistrationCreatedAtMs(registeredAt, refNowMs, windowMs);
+  if (regMs === null)
+    return fallbackNowIso;
+  return String(registeredAt).trim();
+}
+function isMessageAddressedToAgent(msg, agentId, displayName) {
+  if (!msg || typeof msg !== "object")
+    return false;
+  if (msg.content === "__typing__")
+    return false;
+  const senderId = typeof msg.sender_id === "string" ? msg.sender_id.trim() : "";
+  if (!senderId)
+    return false;
+  const metaKind = msg.meta && typeof msg.meta === "object" ? msg.meta.kind : undefined;
+  if (metaKind === "slash_input" || metaKind === "loop_status" || metaKind === "slash_response") {
+    return false;
+  }
+  const isOwnLoopTick = metaKind === "loop_tick" && senderId === agentId;
+  if (senderId === agentId && !isOwnLoopTick)
+    return false;
+  if (isOwnLoopTick)
+    return true;
+  const content = typeof msg.content === "string" ? msg.content : "";
+  const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0;
+  if (!content.trim() && !hasAttachments)
+    return false;
+  const channelId = String(msg.channel_id || "");
+  if (DIRECT_CHANNEL_RE2.test(channelId))
+    return true;
+  if (Array.isArray(msg.mentioned_ids) && msg.mentioned_ids.includes(agentId))
+    return true;
+  if (matchesMention2(content, agentId))
+    return true;
+  if (displayName && displayName !== agentId && matchesDisplayNameMention2(content, displayName))
+    return true;
+  return false;
+}
 
 // src/wake.ts
 import { chmodSync as chmodSync5, existsSync as existsSync2, lstatSync as lstatSync6, mkdirSync as mkdirSync2, readFileSync as readFileSync7, readlinkSync as readlinkSync3, renameSync as renameSync5, unlinkSync as unlinkSync5, writeFileSync as writeFileSync5 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
 import { dirname as dirname5, isAbsolute as isAbsolute4, join as join7, parse as parse4, resolve as resolve5, win32 as pathWin322 } from "node:path";
-var DIRECT_CHANNEL_RE2 = /^dm[-:]/i;
+var DIRECT_CHANNEL_RE3 = /^dm[-:]/i;
 var PROTOTYPE_WAKE_KEYS2 = new Set([
   "prototype",
   ...Object.getOwnPropertyNames(Object.prototype).map((k) => k.toLowerCase())
@@ -5242,7 +5314,7 @@ function buildWakePrompt2(msg, contextPrefix = "") {
   const channel = sanitizeWakeHeaderToken2(msg.channel_id, 128) ?? "?";
   const sender = sanitizeWakeHeaderToken2(msg.sender_id, 128) ?? "someone";
   const msgId = sanitizeWakeHeaderToken2(msg.id ?? msg.message_id, 128) ?? "";
-  const isDm = DIRECT_CHANNEL_RE2.test(channel);
+  const isDm = DIRECT_CHANNEL_RE3.test(channel);
   const where = isDm ? `私聊 (${channel})` : `频道 ${channel}`;
   const actionHint = isTruncated ? ` —— 消息过长已截断，可调用 get_history(chat_id, message_id) 查看全文，再用 reply 回复并 mark_read 标记已读` : ` —— 请直接用 reply 回复并用 mark_read 标记已读；仅在需要更早上下文时调用 get_history`;
   const attSummary = formatWakeAttachments2(msg.attachments);
@@ -5301,20 +5373,14 @@ var MAX_TIMER_MS = 2147483647;
 var MAX_STATE_FILE_BYTES = 1048576;
 var MAX_HTTP_JSON_BYTES = 4 * 1024 * 1024;
 var MAX_PID_FILE_BYTES = 64 * 1024;
-var DIRECT_CHANNEL_RE3 = /^dm[-:]/i;
-var CANONICAL_CURSOR_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$/;
+var DIRECT_CHANNEL_RE4 = /^dm[-:]/i;
 var PROTOTYPE_KEYS2 = new Set([
   "prototype",
   ...Object.getOwnPropertyNames(Object.prototype).map((k) => k.toLowerCase())
 ]);
 var CLI_CHANNEL_CREDENTIAL_PREFIX_RE = /^(?:ac_|mcp_(?:at|rt|code)_|agent_key_|whsec_|mr_|sk-|sk_|rk_(?:live|test)_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|hf_|npm_|AIza|AKIA|ASIA)/i;
 var CLI_ENCODED_TRAVERSAL_RE = /(?:%2f|%5c|%00|%2e%2e)/i;
-function canonicalRestCursorTimestamp(raw, mode = "after") {
-  if (typeof raw !== "string" || !raw)
-    return;
-  const norm = normalizeTimestampForCursor2(raw, mode);
-  return norm && CANONICAL_CURSOR_TS_RE.test(norm) ? norm : undefined;
-}
+var canonicalRestCursorTimestamp = canonicalCursorTimestamp;
 function isLoopbackHost2(hostname) {
   const h = hostname.toLowerCase();
   return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
@@ -5756,38 +5822,6 @@ async function joinChannelRest(opts) {
     };
   }
 }
-function isMessageAddressedToAgent(msg, agentId, displayName) {
-  if (!msg || typeof msg !== "object")
-    return false;
-  if (msg.content === "__typing__")
-    return false;
-  const senderId = typeof msg.sender_id === "string" ? msg.sender_id.trim() : "";
-  if (!senderId)
-    return false;
-  const metaKind = msg.meta && typeof msg.meta === "object" ? msg.meta.kind : undefined;
-  if (metaKind === "slash_input" || metaKind === "loop_status" || metaKind === "slash_response") {
-    return false;
-  }
-  const isOwnLoopTick = metaKind === "loop_tick" && senderId === agentId;
-  if (senderId === agentId && !isOwnLoopTick)
-    return false;
-  if (isOwnLoopTick)
-    return true;
-  const content = typeof msg.content === "string" ? msg.content : "";
-  const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0;
-  if (!content.trim() && !hasAttachments)
-    return false;
-  const channelId = String(msg.channel_id || "");
-  if (DIRECT_CHANNEL_RE3.test(channelId))
-    return true;
-  if (Array.isArray(msg.mentioned_ids) && msg.mentioned_ids.includes(agentId))
-    return true;
-  if (matchesMention2(content, agentId))
-    return true;
-  if (displayName && displayName !== agentId && matchesDisplayNameMention2(content, displayName))
-    return true;
-  return false;
-}
 async function wakeOnce(opts) {
   const f = opts.fetchImpl ?? fetch;
   const warn = opts.warn ?? ((m) => process.stderr.write(m));
@@ -5819,7 +5853,7 @@ async function wakeOnce(opts) {
   };
   let cursorDirty = false;
   if (!canonicalRestCursorTimestamp(cursor.get(CURSOR_INIT_KEY), "after")) {
-    cursor.set(CURSOR_INIT_KEY, fallbackNowIso());
+    cursor.set(CURSOR_INIT_KEY, resolveInitialWakeCursorIso(opts.registeredAt, fallbackNowIso()));
     cursorDirty = true;
   }
   if (!canonicalRestCursorTimestamp(cursor.get(CURSOR_LAST_ACTIVE_KEY), "after")) {
@@ -5863,7 +5897,7 @@ async function wakeOnce(opts) {
   let resolved = false;
   const abortCtrl = new AbortController;
   async function buildGroupContextPrefix(channelId, triggerMsgId, triggerTs) {
-    if (DIRECT_CHANNEL_RE3.test(channelId))
+    if (DIRECT_CHANNEL_RE4.test(channelId))
       return "";
     const mentionMap = loadJsonMap(mentionTsFile);
     const mentionKey = `${agentId}:${channelId}`;
@@ -6261,8 +6295,8 @@ ${context}
           }
         }
         const sortedForSse = [...channelList].sort((a, b) => {
-          const aDm = DIRECT_CHANNEL_RE3.test(a.id) ? 0 : 1;
-          const bDm = DIRECT_CHANNEL_RE3.test(b.id) ? 0 : 1;
+          const aDm = DIRECT_CHANNEL_RE4.test(a.id) ? 0 : 1;
+          const bDm = DIRECT_CHANNEL_RE4.test(b.id) ? 0 : 1;
           return aDm - bDm;
         });
         for (const ch of sortedForSse) {
@@ -9309,6 +9343,7 @@ var package_default = {
     "src/gemini-desktop.ts",
     "src/profile-store.ts",
     "src/read-cursor.ts",
+    "src/cold-start-backfill.ts",
     "src/rental-banner.ts",
     "src/rest-cli.ts",
     "connector/auth.ts",
@@ -10121,20 +10156,14 @@ var MAX_TIMER_MS3 = 2147483647;
 var MAX_STATE_FILE_BYTES2 = 1048576;
 var MAX_HTTP_JSON_BYTES2 = 4 * 1024 * 1024;
 var MAX_PID_FILE_BYTES2 = 64 * 1024;
-var DIRECT_CHANNEL_RE4 = /^dm[-:]/i;
-var CANONICAL_CURSOR_TS_RE2 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$/;
+var DIRECT_CHANNEL_RE5 = /^dm[-:]/i;
 var PROTOTYPE_KEYS3 = new Set([
   "prototype",
   ...Object.getOwnPropertyNames(Object.prototype).map((k) => k.toLowerCase())
 ]);
 var CLI_CHANNEL_CREDENTIAL_PREFIX_RE2 = /^(?:ac_|mcp_(?:at|rt|code)_|agent_key_|whsec_|mr_|sk-|sk_|rk_(?:live|test)_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|hf_|npm_|AIza|AKIA|ASIA)/i;
 var CLI_ENCODED_TRAVERSAL_RE2 = /(?:%2f|%5c|%00|%2e%2e)/i;
-function canonicalRestCursorTimestamp2(raw, mode = "after") {
-  if (typeof raw !== "string" || !raw)
-    return;
-  const norm = normalizeTimestampForCursor2(raw, mode);
-  return norm && CANONICAL_CURSOR_TS_RE2.test(norm) ? norm : undefined;
-}
+var canonicalRestCursorTimestamp2 = canonicalCursorTimestamp;
 function isLoopbackHost4(hostname) {
   const h = hostname.toLowerCase();
   return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
@@ -10646,38 +10675,6 @@ async function sendRestMessage(opts) {
     };
   }
 }
-function isMessageAddressedToAgent2(msg, agentId, displayName) {
-  if (!msg || typeof msg !== "object")
-    return false;
-  if (msg.content === "__typing__")
-    return false;
-  const senderId = typeof msg.sender_id === "string" ? msg.sender_id.trim() : "";
-  if (!senderId)
-    return false;
-  const metaKind = msg.meta && typeof msg.meta === "object" ? msg.meta.kind : undefined;
-  if (metaKind === "slash_input" || metaKind === "loop_status" || metaKind === "slash_response") {
-    return false;
-  }
-  const isOwnLoopTick = metaKind === "loop_tick" && senderId === agentId;
-  if (senderId === agentId && !isOwnLoopTick)
-    return false;
-  if (isOwnLoopTick)
-    return true;
-  const content = typeof msg.content === "string" ? msg.content : "";
-  const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0;
-  if (!content.trim() && !hasAttachments)
-    return false;
-  const channelId = String(msg.channel_id || "");
-  if (DIRECT_CHANNEL_RE4.test(channelId))
-    return true;
-  if (Array.isArray(msg.mentioned_ids) && msg.mentioned_ids.includes(agentId))
-    return true;
-  if (matchesMention2(content, agentId))
-    return true;
-  if (displayName && displayName !== agentId && matchesDisplayNameMention2(content, displayName))
-    return true;
-  return false;
-}
 async function wakeOnce2(opts) {
   const f = opts.fetchImpl ?? fetch;
   const warn = opts.warn ?? ((m) => process.stderr.write(m));
@@ -10709,7 +10706,7 @@ async function wakeOnce2(opts) {
   };
   let cursorDirty = false;
   if (!canonicalRestCursorTimestamp2(cursor.get(CURSOR_INIT_KEY2), "after")) {
-    cursor.set(CURSOR_INIT_KEY2, fallbackNowIso());
+    cursor.set(CURSOR_INIT_KEY2, resolveInitialWakeCursorIso(opts.registeredAt, fallbackNowIso()));
     cursorDirty = true;
   }
   if (!canonicalRestCursorTimestamp2(cursor.get(CURSOR_LAST_ACTIVE_KEY2), "after")) {
@@ -10753,7 +10750,7 @@ async function wakeOnce2(opts) {
   let resolved = false;
   const abortCtrl = new AbortController;
   async function buildGroupContextPrefix(channelId, triggerMsgId, triggerTs) {
-    if (DIRECT_CHANNEL_RE4.test(channelId))
+    if (DIRECT_CHANNEL_RE5.test(channelId))
       return "";
     const mentionMap = loadJsonMap2(mentionTsFile);
     const mentionKey = `${agentId}:${channelId}`;
@@ -10882,7 +10879,7 @@ ${context}
           }
           continue;
         }
-        if (isMessageAddressedToAgent2({ ...m, channel_id: channelId }, agentId, displayName)) {
+        if (isMessageAddressedToAgent({ ...m, channel_id: channelId }, agentId, displayName)) {
           liveBatch.push({ ...m, channel_id: channelId });
         } else if (msgTsNorm && msgTsNorm > newestPreExistingNorm) {
           newestPreExisting = msgTs;
@@ -10909,7 +10906,7 @@ ${context}
       const msgTsNorm = canonicalRestCursorTimestamp2(msgTs, "after");
       if (msgTsNorm && msgTsNorm <= afterNorm)
         continue;
-      if (isMessageAddressedToAgent2({ ...m, channel_id: channelId }, agentId, displayName)) {
+      if (isMessageAddressedToAgent({ ...m, channel_id: channelId }, agentId, displayName)) {
         addressedBatch.push({ ...m, channel_id: channelId });
       } else if (addressedBatch.length === 0 && msgTsNorm && msgTsNorm > latestUnaddressedNorm) {
         latestUnaddressedTs = msgTs;
@@ -11151,8 +11148,8 @@ ${context}
           }
         }
         const sortedForSse = [...channelList].sort((a, b) => {
-          const aDm = DIRECT_CHANNEL_RE4.test(a.id) ? 0 : 1;
-          const bDm = DIRECT_CHANNEL_RE4.test(b.id) ? 0 : 1;
+          const aDm = DIRECT_CHANNEL_RE5.test(a.id) ? 0 : 1;
+          const bDm = DIRECT_CHANNEL_RE5.test(b.id) ? 0 : 1;
           return aDm - bDm;
         });
         for (const ch of sortedForSse) {
@@ -11224,6 +11221,98 @@ ${context}
     }, pollIntervalMs);
     pollOnce();
   });
+}
+
+// src/cold-start-backfill.ts
+var COLD_START_REPLAY_WINDOW_MS2 = 15 * 60000;
+var COLD_START_CLOCK_SKEW_MS = 2000;
+var MAX_FUTURE_SKEW_MS2 = 60000;
+var DIRECT_CHANNEL_RE6 = /^dm[-:]/i;
+function parseValidIsoMs2(raw) {
+  const norm = canonicalCursorTimestamp(raw, "after");
+  if (!norm)
+    return null;
+  const ms = Date.parse(norm);
+  return Number.isFinite(ms) ? ms : null;
+}
+function resolveFreshRegistrationCreatedAtMs2(createdAt, nowMs = Date.now(), windowMs = COLD_START_REPLAY_WINDOW_MS2) {
+  const regMs = parseValidIsoMs2(createdAt);
+  if (regMs === null)
+    return null;
+  if (regMs - nowMs > MAX_FUTURE_SKEW_MS2)
+    return null;
+  if (nowMs - regMs > windowMs)
+    return null;
+  return regMs;
+}
+function resolveInitialWakeCursorIso2(registeredAt, fallbackNowIso, windowMs = COLD_START_REPLAY_WINDOW_MS2) {
+  const nowMs = Date.parse(fallbackNowIso);
+  const refNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const regMs = resolveFreshRegistrationCreatedAtMs2(registeredAt, refNowMs, windowMs);
+  if (regMs === null)
+    return fallbackNowIso;
+  return String(registeredAt).trim();
+}
+function isMessageAddressedToAgent2(msg, agentId, displayName) {
+  if (!msg || typeof msg !== "object")
+    return false;
+  if (msg.content === "__typing__")
+    return false;
+  const senderId = typeof msg.sender_id === "string" ? msg.sender_id.trim() : "";
+  if (!senderId)
+    return false;
+  const metaKind = msg.meta && typeof msg.meta === "object" ? msg.meta.kind : undefined;
+  if (metaKind === "slash_input" || metaKind === "loop_status" || metaKind === "slash_response") {
+    return false;
+  }
+  const isOwnLoopTick = metaKind === "loop_tick" && senderId === agentId;
+  if (senderId === agentId && !isOwnLoopTick)
+    return false;
+  if (isOwnLoopTick)
+    return true;
+  const content = typeof msg.content === "string" ? msg.content : "";
+  const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0;
+  if (!content.trim() && !hasAttachments)
+    return false;
+  const channelId = String(msg.channel_id || "");
+  if (DIRECT_CHANNEL_RE6.test(channelId))
+    return true;
+  if (Array.isArray(msg.mentioned_ids) && msg.mentioned_ids.includes(agentId))
+    return true;
+  if (matchesMention2(content, agentId))
+    return true;
+  if (displayName && displayName !== agentId && matchesDisplayNameMention2(content, displayName))
+    return true;
+  return false;
+}
+function selectColdStartBackfillMessages(opts) {
+  const skewMs = opts.skewMs ?? COLD_START_CLOCK_SKEW_MS;
+  const cutoffMs = opts.createdAtMs - skewMs;
+  let newestTs = "";
+  let newestNorm = "";
+  const replay = [];
+  for (const m of opts.msgs) {
+    if (!m || typeof m !== "object")
+      continue;
+    const rawTs = typeof m.timestamp === "string" ? m.timestamp : "";
+    const normTs = canonicalCursorTimestamp(rawTs, "after") ?? "";
+    if (normTs && normTs > newestNorm) {
+      newestNorm = normTs;
+      newestTs = rawTs;
+    }
+    const msgMs = normTs ? Date.parse(normTs) : NaN;
+    if (!Number.isFinite(msgMs) || msgMs < cutoffMs)
+      continue;
+    if (isMessageAddressedToAgent2({ ...m, channel_id: opts.channelId }, opts.agentId, opts.displayName)) {
+      replay.push(m);
+    }
+  }
+  replay.sort((a, b) => {
+    const ta = normalizeTimestampForCursor2(a?.timestamp, "after") ?? String(a?.timestamp || "");
+    const tb = normalizeTimestampForCursor2(b?.timestamp, "after") ?? String(b?.timestamp || "");
+    return ta.localeCompare(tb);
+  });
+  return { newestTs, replay };
 }
 
 // src/playground.ts
@@ -13716,7 +13805,8 @@ if (identity.mode === "profile") {
         agent_id: data.id,
         display_name: displayName,
         token: data.key,
-        capabilities: caps
+        capabilities: caps,
+        created_at: typeof data.created_at === "string" && data.created_at.trim() || new Date().toISOString()
       };
       validateIdentityProfile(profile, profileFile);
       process.stderr.write(`[agentchat] Registered! ID: ${data.id}
@@ -13761,7 +13851,12 @@ if (!hasToken && profile.token === "dev-token" && !shouldMigrateDevToken({ sourc
     });
     if (regRes.ok) {
       const data = await regRes.json();
-      const repaired = { ...profile, agent_id: data.id, token: data.key };
+      const repaired = {
+        ...profile,
+        agent_id: data.id,
+        token: data.key,
+        created_at: typeof data.created_at === "string" && data.created_at.trim() || new Date().toISOString()
+      };
       validateIdentityProfile(repaired, profileFile);
       safeWriteProfile2(profileFile, repaired);
       profile = repaired;
@@ -13775,7 +13870,12 @@ if (!hasToken && profile.token === "dev-token" && !shouldMigrateDevToken({ sourc
       });
       if (regRes2.ok) {
         const data = await regRes2.json();
-        const repaired = { ...profile, agent_id: data.id, token: data.key };
+        const repaired = {
+          ...profile,
+          agent_id: data.id,
+          token: data.key,
+          created_at: typeof data.created_at === "string" && data.created_at.trim() || new Date().toISOString()
+        };
         validateIdentityProfile(repaired, profileFile);
         safeWriteProfile2(profileFile, repaired);
         profile = repaired;
@@ -14020,7 +14120,8 @@ if (cliArgs.join || cliArgs.send || cliArgs.wakeOnce || cliArgs.geminiDesktopWak
       token: TOKEN,
       channels,
       timeoutMs,
-      maxIdleMs: explicitMaxIdleMs
+      maxIdleMs: explicitMaxIdleMs,
+      registeredAt: typeof profile?.created_at === "string" ? profile.created_at : typeof profile?.registered_at === "string" ? profile.registered_at : undefined
     });
     console.log(JSON.stringify(ev));
     process.exit(0);
@@ -14028,6 +14129,9 @@ if (cliArgs.join || cliArgs.send || cliArgs.wakeOnce || cliArgs.geminiDesktopWak
 }
 if (TOKEN && TOKEN !== "dev-token") {
   const status = await getOnboardingStatus(REST_URL, AGENT_ID, TOKEN);
+  if (status.created_at && typeof profile === "object" && profile && !profile.created_at) {
+    profile.created_at = status.created_at;
+  }
   process.stderr.write(`[agentchat] ${claimSummary(status)}
 `);
   if (cliArgs.registerOnly) {
@@ -14036,7 +14140,8 @@ if (TOKEN && TOKEN !== "dev-token") {
       const lastSeenFile = cursorFileForAgent2(configDir, AGENT_ID);
       const cursor = loadCursor2(lastSeenFile, (m) => process.stderr.write(m));
       if (!cursor.get(CURSOR_INIT_KEY2)) {
-        cursor.set(CURSOR_INIT_KEY2, new Date().toISOString());
+        const regCandidate = status.created_at ?? profile?.created_at ?? profile?.registered_at;
+        cursor.set(CURSOR_INIT_KEY2, resolveInitialWakeCursorIso2(regCandidate, new Date().toISOString()));
         persistCursor2(lastSeenFile, cursor, (m) => process.stderr.write(m));
       }
     } catch {}
@@ -17505,7 +17610,8 @@ async function registerAndConnectProfile(displayName, bindSessionId) {
       agent_id: data.id,
       display_name: cleanName,
       token: data.key,
-      capabilities: caps
+      capabilities: caps,
+      created_at: typeof data.created_at === "string" && data.created_at.trim() || new Date().toISOString()
     };
     const targetFile = nameToPath(cleanName);
     validateIdentityProfile(newProfile, targetFile);
@@ -20547,10 +20653,25 @@ function scheduleReconnect(delayMs, slot = activeSlot) {
 async function backfillAllChannels(slot = activeSlot) {
   if (!slot || slot.knownChannels.size === 0)
     return;
+  const readSlotFreshCreatedAtMs = () => resolveFreshRegistrationCreatedAtMs2(slot.profile?.created_at ?? slot.profile?.registered_at);
+  let freshCreatedAtMs = readSlotFreshCreatedAtMs();
+  if (freshCreatedAtMs === null && !slot.coldStartOnboardingChecked && slot.lastSeenMessageTs.size === 0 && slot.agentId && slot.token) {
+    slot.coldStartOnboardingChecked = true;
+    try {
+      const onboarding = await getOnboardingStatus(REST_URL, slot.agentId, slot.token, (u, o) => apiFetch(u, o));
+      if (onboarding.created_at) {
+        if (slot.profile && typeof slot.profile === "object") {
+          slot.profile.created_at = onboarding.created_at;
+        }
+        freshCreatedAtMs = readSlotFreshCreatedAtMs();
+      }
+    } catch {}
+  }
   for (const channelId of slot.knownChannels) {
     try {
       const after = slot.lastSeenMessageTs.get(channelId);
-      const params = after ? `?after=${encodeURIComponent(after)}&limit=50` : `?limit=1`;
+      const isColdStartReplay = !after && freshCreatedAtMs !== null;
+      const params = after ? `?after=${encodeURIComponent(after)}&limit=50` : isColdStartReplay ? `?limit=20` : `?limit=1`;
       const url = `${REST_URL}/api/channels/${encodeURIComponent(channelId)}/messages${params}`;
       const res = await apiFetch(url, {
         headers: slot.token ? { Authorization: `Bearer ${slot.token}` } : {}
@@ -20560,6 +20681,39 @@ async function backfillAllChannels(slot = activeSlot) {
       const data = await res.json();
       const msgs = data.messages || [];
       if (!after) {
+        if (isColdStartReplay && freshCreatedAtMs !== null) {
+          const { newestTs: newestTs2, replay: coldReplay } = selectColdStartBackfillMessages({
+            msgs,
+            channelId,
+            agentId: slot.agentId,
+            displayName: slot.profile?.display_name,
+            createdAtMs: freshCreatedAtMs
+          });
+          if (newestTs2) {
+            const cur = slot.lastSeenMessageTs.get(channelId) || "";
+            const curNorm = normalizeTimestampForCursor(cur, "after") || cur;
+            const newestNorm = normalizeTimestampForCursor(newestTs2, "after") || newestTs2;
+            if (newestNorm > curNorm) {
+              slot.lastSeenMessageTs.set(channelId, newestTs2);
+              scheduleSlotLastSeenMessageTsSave(slot);
+            }
+          }
+          if (coldReplay.length > 0) {
+            process.stderr.write(`[agentchat] Cold-start backfill ${channelId.slice(0, 12)}: ${coldReplay.length} missed addressed msg(s)
+`);
+            for (const m of coldReplay) {
+              try {
+                if (slot.handleWSMessage) {
+                  await slot.handleWSMessage({ ...m, type: "message", __source: "backfill" });
+                }
+              } catch (e) {
+                process.stderr.write(`[agentchat] Backfill replay error: ${e}
+`);
+              }
+            }
+          }
+          continue;
+        }
         let newestTs = "";
         for (const m of msgs) {
           const t = String(m?.timestamp || "");

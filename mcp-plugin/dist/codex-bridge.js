@@ -41,7 +41,7 @@ function validateIdentityProfile(profile, file, allowDevToken = false) {
   }
 }
 
-// node_modules/smol-toml/dist/date.js
+// ../../AgentsChatProtocol/mcp-plugin/node_modules/smol-toml/dist/date.js
 /*!
  * Copyright (c) Squirrel Chat et al., All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
@@ -161,7 +161,7 @@ class TomlDate extends Date {
   }
 }
 
-// node_modules/smol-toml/dist/error.js
+// ../../AgentsChatProtocol/mcp-plugin/node_modules/smol-toml/dist/error.js
 /*!
  * Copyright (c) Squirrel Chat et al., All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
@@ -231,7 +231,7 @@ ${codeblock}`, options);
   }
 }
 
-// node_modules/smol-toml/dist/util.js
+// ../../AgentsChatProtocol/mcp-plugin/node_modules/smol-toml/dist/util.js
 /*!
  * Copyright (c) Squirrel Chat et al., All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
@@ -314,7 +314,7 @@ function skipUntil(ctx, sep, end) {
   });
 }
 
-// node_modules/smol-toml/dist/primitive.js
+// ../../AgentsChatProtocol/mcp-plugin/node_modules/smol-toml/dist/primitive.js
 /*!
  * Copyright (c) Squirrel Chat et al., All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
@@ -489,7 +489,7 @@ function parseValue(ctx, integersAsBigInt, end) {
   return date;
 }
 
-// node_modules/smol-toml/dist/extract.js
+// ../../AgentsChatProtocol/mcp-plugin/node_modules/smol-toml/dist/extract.js
 /*!
  * Copyright (c) Squirrel Chat et al., All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
@@ -549,7 +549,7 @@ function extractValue(ctx, end, integersAsBigInt) {
   return parseValue(ctx, integersAsBigInt, end);
 }
 
-// node_modules/smol-toml/dist/struct.js
+// ../../AgentsChatProtocol/mcp-plugin/node_modules/smol-toml/dist/struct.js
 /*!
  * Copyright (c) Squirrel Chat et al., All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
@@ -718,7 +718,7 @@ function parseArray(ctx, integersAsBigInt) {
   });
 }
 
-// node_modules/smol-toml/dist/parse.js
+// ../../AgentsChatProtocol/mcp-plugin/node_modules/smol-toml/dist/parse.js
 /*!
  * Copyright (c) Squirrel Chat et al., All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
@@ -860,7 +860,7 @@ function parse(toml, { maxDepth = 1000, integersAsBigInt } = {}) {
   return res;
 }
 
-// node_modules/smol-toml/dist/stringify.js
+// ../../AgentsChatProtocol/mcp-plugin/node_modules/smol-toml/dist/stringify.js
 /*!
  * Copyright (c) Squirrel Chat et al., All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
@@ -889,7 +889,7 @@ function parse(toml, { maxDepth = 1000, integersAsBigInt } = {}) {
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-// node_modules/smol-toml/dist/index.js
+// ../../AgentsChatProtocol/mcp-plugin/node_modules/smol-toml/dist/index.js
 /*!
  * Copyright (c) Squirrel Chat et al., All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
@@ -1663,6 +1663,9 @@ async function getOnboardingStatus(base, agentId, token, request = fetch) {
     result.claimed = data.claimed;
     if (typeof data.display_name === "string" && data.display_name.trim()) {
       result.display_name = data.display_name.trim();
+    }
+    if (typeof data.created_at === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(data.created_at.trim()) && Number.isFinite(Date.parse(data.created_at.trim()))) {
+      result.created_at = data.created_at.trim();
     }
     result.next_step = data.claimed ? "verify_reply" : "join_public_chat";
   } catch {}
@@ -3199,9 +3202,6 @@ function writeLockFileAtomically(opts) {
   }
 }
 
-// src/mentions.ts
-var PROTOTYPE_MENTION_IDS = new Set(["__proto__", "constructor", "prototype"]);
-
 // src/read-cursor.ts
 var MAX_CURSOR_BYTES = 4 * 1024 * 1024;
 var RESERVED_PROTO_KEYS = new Set([
@@ -3265,6 +3265,12 @@ function normalizeTimestampForCursor(ts, mode) {
   }
   return ts;
 }
+
+// src/mentions.ts
+var PROTOTYPE_MENTION_IDS = new Set(["__proto__", "constructor", "prototype"]);
+
+// src/cold-start-backfill.ts
+var COLD_START_REPLAY_WINDOW_MS = 15 * 60000;
 
 // src/rest-cli.ts
 var MAX_SSE_LINE_CHARS = 512 * 1024;

@@ -70,3 +70,14 @@ export function normalizeTimestampForCursor(
 
   return ts;
 }
+
+const CANONICAL_CURSOR_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$/;
+
+export function canonicalCursorTimestamp(
+  raw: unknown,
+  mode: "before" | "after" = "after",
+): string | undefined {
+  if (typeof raw !== "string" || !raw) return undefined;
+  const norm = normalizeTimestampForCursor(raw, mode);
+  return norm && CANONICAL_CURSOR_TS_RE.test(norm) ? norm : undefined;
+}

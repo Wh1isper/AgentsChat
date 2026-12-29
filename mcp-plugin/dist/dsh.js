@@ -1363,9 +1363,6 @@ var NON_PROFILE_JSON_FILES = new Set([
 import { homedir as homedir3, tmpdir } from "node:os";
 import { basename, dirname as dirname4, isAbsolute as isAbsolute3, join as join3, resolve as resolve2 } from "node:path";
 
-// src/mentions.ts
-var PROTOTYPE_MENTION_IDS = new Set(["__proto__", "constructor", "prototype"]);
-
 // src/read-cursor.ts
 var MAX_CURSOR_BYTES = 4 * 1024 * 1024;
 var RESERVED_PROTO_KEYS = new Set([
@@ -1374,6 +1371,12 @@ var RESERVED_PROTO_KEYS = new Set([
   "prototype",
   ...Object.getOwnPropertyNames(Object.prototype).map((k) => k.toLowerCase())
 ]);
+
+// src/mentions.ts
+var PROTOTYPE_MENTION_IDS = new Set(["__proto__", "constructor", "prototype"]);
+
+// src/cold-start-backfill.ts
+var COLD_START_REPLAY_WINDOW_MS = 15 * 60000;
 
 // src/wake.ts
 import { chmodSync as chmodSync2, existsSync as existsSync2, lstatSync as lstatSync3, mkdirSync as mkdirSync2, readFileSync as readFileSync3, readlinkSync, renameSync as renameSync2, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";

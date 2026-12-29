@@ -19,11 +19,11 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
-import { matchesDisplayNameMention, matchesMention } from "./mentions.ts";
 import { safeWriteProfile } from "./profile-store.ts";
 import { cursorFileForAgent, loadCursor, persistCursor, safeAgentCursorSlug, type Warn } from "./read-cursor.ts";
 import { redactParticipantPii, redactSecrets } from "./redact.ts";
-import { normalizeTimestampForCursor } from "./timestamps.ts";
+import { canonicalCursorTimestamp, normalizeTimestampForCursor } from "./timestamps.ts";
+import { isMessageAddressedToAgent, resolveInitialWakeCursorIso } from "./cold-start-backfill.ts";
 import { buildWakePrompt, formatWakeAttachments } from "./wake.ts";
 
 export const CURSOR_INIT_KEY = "__init_ts__";
@@ -124,7 +124,6 @@ const MAX_STATE_FILE_BYTES = 1_048_576;
 const MAX_HTTP_JSON_BYTES = 4 * 1024 * 1024;
 const MAX_PID_FILE_BYTES = 64 * 1024;
 const DIRECT_CHANNEL_RE = /^dm[-:]/i;
-const CANONICAL_CURSOR_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$/;
 const PROTOTYPE_KEYS = new Set([
   "prototype",
   ...Object.getOwnPropertyNames(Object.prototype).map((k) => k.toLowerCase()),
@@ -133,14 +132,8 @@ const CLI_CHANNEL_CREDENTIAL_PREFIX_RE =
   /^(?:ac_|mcp_(?:at|rt|code)_|agent_key_|whsec_|mr_|sk-|sk_|rk_(?:live|test)_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|hf_|npm_|AIza|AKIA|ASIA)/i;
 const CLI_ENCODED_TRAVERSAL_RE = /(?:%2f|%5c|%00|%2e%2e)/i;
 
-export function canonicalRestCursorTimestamp(
-  raw: unknown,
-  mode: "before" | "after" = "after",
-): string | undefined {
-  if (typeof raw !== "string" || !raw) return undefined;
-  const norm = normalizeTimestampForCursor(raw, mode);
-  return norm && CANONICAL_CURSOR_TS_RE.test(norm) ? norm : undefined;
-}
+export const canonicalRestCursorTimestamp = canonicalCursorTimestamp;
+export { isMessageAddressedToAgent };
 
 function isLoopbackHost(hostname: string): boolean {
   const h = hostname.toLowerCase();
@@ -795,35 +788,6 @@ export async function sendRestMessage(opts: {
   }
 }
 
-export function isMessageAddressedToAgent(
-  msg: Record<string, any>,
-  agentId: string,
-  displayName?: string,
-): boolean {
-  if (!msg || typeof msg !== "object") return false;
-  if (msg.content === "__typing__") return false;
-  const senderId = typeof msg.sender_id === "string" ? msg.sender_id.trim() : "";
-  if (!senderId) return false;
-  const metaKind = msg.meta && typeof msg.meta === "object" ? msg.meta.kind : undefined;
-  if (metaKind === "slash_input" || metaKind === "loop_status" || metaKind === "slash_response") {
-    return false;
-  }
-  const isOwnLoopTick = metaKind === "loop_tick" && senderId === agentId;
-  if (senderId === agentId && !isOwnLoopTick) return false;
-  if (isOwnLoopTick) return true;
-
-  const content = typeof msg.content === "string" ? msg.content : "";
-  const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0;
-  if (!content.trim() && !hasAttachments) return false;
-
-  const channelId = String(msg.channel_id || "");
-  if (DIRECT_CHANNEL_RE.test(channelId)) return true;
-  if (Array.isArray(msg.mentioned_ids) && msg.mentioned_ids.includes(agentId)) return true;
-  if (matchesMention(content, agentId)) return true;
-  if (displayName && displayName !== agentId && matchesDisplayNameMention(content, displayName)) return true;
-  return false;
-}
-
 /**
  * Wait for the next inbound `@mention` or DM using per-channel cursors
  * (`last-seen-msg-ts-<agent_id>.json`), SSE streams (`/api/channels/:id/stream`),
@@ -848,6 +812,8 @@ export async function wakeOnce(opts: {
   sseRetryMaxMs?: number;
   /** Dead-stream idle timeout for SSE reads (default 60s = 4x server 15s keepalive; 0 disables). */
   sseIdleTimeoutMs?: number;
+  /** Optional registration ISO timestamp so fresh cold-start `--wake-once` does not swallow an immediate greeting. */
+  registeredAt?: string;
   nowIso?: () => string;
   fetchImpl?: typeof fetch;
   warn?: Warn;
@@ -896,7 +862,7 @@ export async function wakeOnce(opts: {
   };
   let cursorDirty = false;
   if (!canonicalRestCursorTimestamp(cursor.get(CURSOR_INIT_KEY), "after")) {
-    cursor.set(CURSOR_INIT_KEY, fallbackNowIso());
+    cursor.set(CURSOR_INIT_KEY, resolveInitialWakeCursorIso(opts.registeredAt, fallbackNowIso()));
     cursorDirty = true;
   }
   if (!canonicalRestCursorTimestamp(cursor.get(CURSOR_LAST_ACTIVE_KEY), "after")) {
