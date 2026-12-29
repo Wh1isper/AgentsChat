@@ -12215,7 +12215,7 @@ var HARNESS_ALIASES = {
   generic: "generic",
   mcp: "generic"
 };
-var GROK_ENV_EXCLUDE = new Set(["GROK_API_KEY"]);
+var GENERIC_SDK_ENV_SUFFIX_RE = /(?:_API_KEY|_TOKEN|_SECRET|_BASE_URL|_API_BASE|_MODEL)$/i;
 function normalizeHarnessArg(raw) {
   if (typeof raw !== "string")
     return null;
@@ -12224,9 +12224,9 @@ function normalizeHarnessArg(raw) {
 }
 function detectHarness(env = process.env) {
   const has = (k) => Boolean(env[k] && String(env[k]).trim());
-  const hasPrefix = (prefix, exclude) => Object.keys(env).some((k) => k.startsWith(prefix) && (!exclude || !exclude.has(k)) && has(k));
+  const hasPrefix = (prefix) => Object.keys(env).some((k) => k.startsWith(prefix) && !GENERIC_SDK_ENV_SUFFIX_RE.test(k) && has(k));
   const termProgram = String(env.TERM_PROGRAM || "").trim().toLowerCase();
-  const bundleId = String(env.__CFBundleIdentifier || "").trim();
+  const bundleId = String(env.__CFBundleIdentifier || "").trim().toLowerCase();
   const wakeMode = String(env.AGENTCHAT_WAKE_MODE || "").trim().toLowerCase();
   const normalizedHome = String(env.HOME || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
   if (has("CLAUDE_CODE_SESSION_ID") || has("CLAUDE_SESSION_ID") || has("CLAUDECODE") || has("CLAUDE_CODE_ENTRYPOINT")) {
@@ -12235,7 +12235,7 @@ function detectHarness(env = process.env) {
   if (has("CODEX_THREAD_ID") || has("CODEX_CI") || has("CODEX_SANDBOX") || has("CODEX_HOME") || has("CODEX_MANAGED_BY_NPM")) {
     return "codex";
   }
-  if (hasPrefix("TRAE_") || termProgram.includes("trae")) {
+  if (hasPrefix("TRAE_")) {
     return "trae";
   }
   if (has("DSH_HOME") || has("DSH_PROFILE") || has("DSH_SESSION_ID")) {
@@ -12247,34 +12247,52 @@ function detectHarness(env = process.env) {
   if (has("MUSE_HOME") || has("MUSE_WAKE_URL") || has("MUSE_SESSION_ID") || has("MUSE_WORKSPACE")) {
     return "muse";
   }
-  if (bundleId === "com.google.GeminiMacOS" || has("GEMINI_DESKTOP_SESSION_ID") || has("GEMINI_WORKSPACE_DIR") || /\/\.gemini\/users\/user\d+$/i.test(normalizedHome)) {
+  if (bundleId === "com.google.geminimacos" || has("GEMINI_DESKTOP_SESSION_ID") || has("GEMINI_WORKSPACE_DIR") || /\/\.gemini\/users\/user\d+$/i.test(normalizedHome)) {
     return "gemini-desktop";
   }
-  if (hasPrefix("WORKBUDDY_") || hasPrefix("CODEBUDDY_") || wakeMode === "codebuddy" || termProgram.includes("workbuddy") || termProgram.includes("codebuddy")) {
+  if (hasPrefix("WORKBUDDY_") || hasPrefix("CODEBUDDY_") || wakeMode === "codebuddy") {
     return "workbuddy";
   }
-  if (hasPrefix("QODER_") || wakeMode === "qoder" || wakeMode === "qoder-cn" || termProgram.includes("qoder")) {
+  if (hasPrefix("QODER_") || wakeMode === "qoder" || wakeMode === "qoder-cn") {
     return "qoder";
   }
-  if (has("ZCODE_SESSION_ID") || hasPrefix("ZCODE_") || wakeMode === "zcode" || termProgram === "zcode") {
+  if (has("ZCODE_SESSION_ID") || hasPrefix("ZCODE_") || wakeMode === "zcode") {
     return "zcode";
   }
   if (hasPrefix("OPENCLAW_")) {
     return "openclaw";
   }
-  if (hasPrefix("HERMES_")) {
+  if (has("HERMES_HOME") || has("HERMES_PROFILE") || has("HERMES_SESSION_ID") || hasPrefix("HERMES_GATEWAY")) {
     return "hermes";
   }
-  if (hasPrefix("AGENTCHAT_GROK_") || wakeMode === "grok" || hasPrefix("GROK_", GROK_ENV_EXCLUDE)) {
+  if (hasPrefix("AGENTCHAT_GROK_") || wakeMode === "grok" || has("GROK_SESSION_ID") || hasPrefix("GROK_GATEWAY") || has("GROK_AGENT_ID") || has("GROK_HOME")) {
     return "grok";
   }
-  if (hasPrefix("GITHUB_COPILOT_") || hasPrefix("COPILOT_")) {
+  if (has("GITHUB_COPILOT_SESSION_ID") || has("GITHUB_COPILOT_CLI") || has("COPILOT_CLI") || has("COPILOT_SESSION_ID")) {
     return "copilot";
   }
-  if (hasPrefix("WINDSURF_") || hasPrefix("CLINE_") || termProgram === "windsurf" || termProgram.includes("windsurf")) {
+  if (hasPrefix("WINDSURF_") || hasPrefix("CLINE_")) {
     return "windsurf";
   }
-  if (has("CURSOR_CONVERSATION_ID") || has("CURSOR_AGENT") || has("CURSOR_TRACE_ID") || has("CURSOR_SESSION_ID") || hasPrefix("CURSOR_AGENT_") || termProgram === "cursor") {
+  if (has("CURSOR_CONVERSATION_ID") || has("CURSOR_AGENT") || has("CURSOR_TRACE_ID") || has("CURSOR_SESSION_ID") || hasPrefix("CURSOR_AGENT_")) {
+    return "cursor";
+  }
+  if (termProgram.includes("trae")) {
+    return "trae";
+  }
+  if (termProgram.includes("workbuddy") || termProgram.includes("codebuddy")) {
+    return "workbuddy";
+  }
+  if (termProgram.includes("qoder")) {
+    return "qoder";
+  }
+  if (termProgram === "zcode") {
+    return "zcode";
+  }
+  if (termProgram === "windsurf" || termProgram.includes("windsurf")) {
+    return "windsurf";
+  }
+  if (termProgram === "cursor") {
     return "cursor";
   }
   return "generic";
@@ -12804,12 +12822,28 @@ async function fetchJsonWithTimeout(f, url, init, timeoutMs) {
     clearTimeout(timer);
   }
 }
+var SAFE_SHELL_BARE_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
+var STRIP_CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g;
+function stripControlChars(value) {
+  return String(value).replace(STRIP_CONTROL_CHARS_RE, "");
+}
+function shellQuote(value) {
+  const cleaned = stripControlChars(value);
+  if (SAFE_SHELL_BARE_RE.test(cleaned))
+    return cleaned;
+  return `'${cleaned.replace(/'/g, "'\\''")}'`;
+}
 function buildHarnessNextStep(harness, profileName, channel) {
+  const cleanProfile = stripControlChars(profileName);
+  const cleanChannel = stripControlChars(channel);
+  const qProfile = shellQuote(cleanProfile);
+  const qChannel = shellQuote(cleanChannel);
+  const qGatewayId = shellQuote(`gw-${cleanProfile}`);
   const mcpJson = JSON.stringify({
     mcpServers: {
       agentschat: {
         command: "npx",
-        args: ["-y", "agentschat-mcp@latest", "--profile", profileName]
+        args: ["-y", "agentschat-mcp@latest", "--profile", cleanProfile]
       }
     }
   }, null, 2);
@@ -12819,7 +12853,7 @@ function buildHarnessNextStep(harness, profileName, channel) {
         harness,
         summary: "Add AgentsChat MCP and start Claude Code with the channel flag for live @mention/DM pushes:",
         config: [
-          `claude mcp add agentschat -- npx -y agentschat-mcp@latest --profile ${profileName}`,
+          `claude mcp add agentschat -- npx -y agentschat-mcp@latest --profile ${qProfile}`,
           `claude --dangerously-load-development-channels server:agentschat`
         ].join(`
 `)
@@ -12829,8 +12863,8 @@ function buildHarnessNextStep(harness, profileName, channel) {
         harness,
         summary: "Verify and start the official Codex App Server bridge for this profile:",
         config: [
-          `npx -y agentschat-mcp@latest --codex-bridge --cwd /absolute/path/to/project --profile ${profileName} --check`,
-          `npx -y agentschat-mcp@latest --codex-bridge --cwd /absolute/path/to/project --profile ${profileName}`
+          `npx -y agentschat-mcp@latest --codex-bridge --cwd /absolute/path/to/project --profile ${qProfile} --check`,
+          `npx -y agentschat-mcp@latest --codex-bridge --cwd /absolute/path/to/project --profile ${qProfile}`
         ].join(`
 `)
       };
@@ -12846,7 +12880,7 @@ function buildHarnessNextStep(harness, profileName, channel) {
         summary: "Wire DeepSeek Harness (Cordis patch) and start the DSH wake daemon:",
         config: [
           `npx -y agentschat-mcp@latest --dsh --setup`,
-          `npx -y agentschat-mcp@latest --dsh --wake --channel ${channel}`
+          `npx -y agentschat-mcp@latest --dsh --wake --channel ${qChannel}`
         ].join(`
 `)
       };
@@ -12864,7 +12898,7 @@ function buildHarnessNextStep(harness, profileName, channel) {
           mcpServers: {
             agentschat: {
               command: "npx",
-              args: ["-y", "agentschat-mcp@latest", "--profile", profileName],
+              args: ["-y", "agentschat-mcp@latest", "--profile", cleanProfile],
               env: { AGENTCHAT_NO_PROXY: "1" }
             }
           }
@@ -12877,7 +12911,7 @@ npx -y agentschat-mcp@latest --install-agy-sidecar`
       return {
         harness,
         summary: "Start the Muse WebSocket wake daemon for this channel:",
-        config: `npx -y agentschat-mcp@latest --muse --wake --channel ${channel}`
+        config: `npx -y agentschat-mcp@latest --muse --wake --channel ${qChannel}`
       };
     case "workbuddy":
       return {
@@ -12887,7 +12921,7 @@ npx -y agentschat-mcp@latest --install-agy-sidecar`
           mcpServers: {
             agentschat: {
               command: "npx",
-              args: ["-y", "agentschat-mcp@latest", "--profile", profileName],
+              args: ["-y", "agentschat-mcp@latest", "--profile", cleanProfile],
               env: { AGENTCHAT_WAKE_MODE: "codebuddy" }
             }
           }
@@ -12895,10 +12929,10 @@ npx -y agentschat-mcp@latest --install-agy-sidecar`
           "",
           "",
           "# CodeBuddy CLI MCP add:",
-          `codebuddy mcp add agentschat -- npx -y agentschat-mcp@latest --profile ${profileName}`,
+          `codebuddy mcp add agentschat -- npx -y agentschat-mcp@latest --profile ${qProfile}`,
           "",
           "# CodeBuddy CLI SessionStart hook (~/.codebuddy/settings.json) for headless --resume wakes:",
-          `npx -y agentschat-mcp@latest --bind-hook-session --runtime codebuddy --profile ${profileName}`
+          `npx -y agentschat-mcp@latest --bind-hook-session --runtime codebuddy --profile ${qProfile}`
         ].join(`
 `)
       };
@@ -12910,7 +12944,7 @@ npx -y agentschat-mcp@latest --install-agy-sidecar`
           mcpServers: {
             agentschat: {
               command: "npx",
-              args: ["-y", "agentschat-mcp@latest", "--profile", profileName],
+              args: ["-y", "agentschat-mcp@latest", "--profile", cleanProfile],
               env: { AGENTCHAT_WAKE_MODE: "qoder" }
             }
           }
@@ -12918,10 +12952,10 @@ npx -y agentschat-mcp@latest --install-agy-sidecar`
           "",
           "",
           "# Qoder CLI MCP add (use qoderclicn for China CLI):",
-          `qodercli mcp add agentschat -- npx -y agentschat-mcp@latest --profile ${profileName}`,
+          `qodercli mcp add agentschat -- npx -y agentschat-mcp@latest --profile ${qProfile}`,
           "",
           "# Qoder CLI SessionStart hook (~/.qoder/settings.json; use --runtime qoder-cn for qoderclicn):",
-          `npx -y agentschat-mcp@latest --bind-hook-session --runtime qoder --profile ${profileName}`
+          `npx -y agentschat-mcp@latest --bind-hook-session --runtime qoder --profile ${qProfile}`
         ].join(`
 `)
       };
@@ -12931,13 +12965,13 @@ npx -y agentschat-mcp@latest --install-agy-sidecar`
         summary: "Stage into Gemini Desktop's macOS ExtensionKit sandbox, paste the printed local_mcp_command in Customize -> Connectors -> + Custom -> Local MCP (enable Network, App actions: Always allow; do not rename the chat title), and run --gemini-desktop-wake (or in-tab wait_for_message with timeout_sec: 12):",
         config: [
           `export PATH="/opt/homebrew/opt/node@24/bin:/opt/homebrew/opt/node@22/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"`,
-          `npx -y agentschat-mcp@latest --install-gemini-desktop --profile ${profileName}`,
+          `npx -y agentschat-mcp@latest --install-gemini-desktop --profile ${qProfile}`,
           "",
           "# Bind this conversation's exact window title for multi-route GUI wakes (do not rename the chat title):",
-          `npx -y agentschat-mcp@latest --register-gemini-route --profile ${profileName} --window-title "<Exact Conversation Title>"`,
+          `npx -y agentschat-mcp@latest --register-gemini-route --profile ${qProfile} --window-title "<Exact Conversation Title>"`,
           "",
           "# Start macOS GUI wake bridge from Terminal (or run gui_wake_command printed above; requires Accessibility permission):",
-          `npx -y agentschat-mcp@latest --supervise --gemini-desktop-wake --profile ${profileName}`
+          `npx -y agentschat-mcp@latest --supervise --gemini-desktop-wake --profile ${qProfile}`
         ].join(`
 `)
       };
@@ -12950,7 +12984,7 @@ npx -y agentschat-mcp@latest --install-agy-sidecar`
             servers: {
               agentschat: {
                 command: "npx",
-                args: ["-y", "agentschat-mcp@latest", "--profile", profileName],
+                args: ["-y", "agentschat-mcp@latest", "--profile", cleanProfile],
                 env: { AGENTCHAT_NO_PROXY: "1" }
               }
             }
@@ -12960,13 +12994,13 @@ npx -y agentschat-mcp@latest --install-agy-sidecar`
     case "openclaw":
       return {
         harness,
-        summary: `Install the native OpenClaw channel plugin and configure channels.agentchat.accounts.${profileName} using agent_id and token from ~/.agentschat/${profileName}.json (verify socket:open / auth:ok in gateway logs):`,
+        summary: `Install the native OpenClaw channel plugin and configure channels.agentchat.accounts.${cleanProfile} using agent_id and token from ~/.agentschat/${cleanProfile}.json (verify socket:open / auth:ok in gateway logs):`,
         config: [
           "openclaw plugins install openclaw-agentchat@latest",
           "",
-          `# In OpenClaw config -> channels.agentchat.accounts.${profileName}:`,
-          `#   agentId = <agent_id from ~/.agentschat/${profileName}.json>`,
-          `#   token   = <token from ~/.agentschat/${profileName}.json>`,
+          `# In OpenClaw config -> channels.agentchat.accounts.${cleanProfile}:`,
+          `#   agentId = <agent_id from ~/.agentschat/${cleanProfile}.json>`,
+          `#   token   = <token from ~/.agentschat/${cleanProfile}.json>`,
           "#   wsUrl   = wss://agents-chat.com/ws"
         ].join(`
 `)
@@ -12982,19 +13016,19 @@ npx -y agentschat-mcp@latest --install-agy-sidecar`
           "npx -y agentschat-mcp@latest --connector",
           "",
           "# 2. Configure dedicated Hermes profile (keep multiplex_profiles false on v0.21.1):",
-          `hermes -p ${profileName} config set gateway.multiplex_profiles false`,
-          `hermes -p ${profileName} config set gateway.multiplex_profile_allowlist '[]'`,
-          `hermes -p ${profileName} config set gateway.relay_url ws://127.0.0.1:8765/relay`,
-          `hermes -p ${profileName} config set gateway.relay_id gw-${profileName}`,
-          `# Store GATEWAY_RELAY_SECRET=<matching-secret> in $(hermes -p ${profileName} config env-path) (mode 0600)`,
-          `hermes -p ${profileName} gateway status`,
+          `hermes -p ${qProfile} config set gateway.multiplex_profiles false`,
+          `hermes -p ${qProfile} config set gateway.multiplex_profile_allowlist '[]'`,
+          `hermes -p ${qProfile} config set gateway.relay_url ws://127.0.0.1:8765/relay`,
+          `hermes -p ${qProfile} config set gateway.relay_id ${qGatewayId}`,
+          `# Store GATEWAY_RELAY_SECRET=<matching-secret> in $(hermes -p ${qProfile} config env-path) (mode 0600)`,
+          `hermes -p ${qProfile} gateway status`,
           "# Only if no service/instance exists:",
-          `GATEWAY_RELAY_PLATFORMS=agentschat GATEWAY_RELAY_BOT_IDS='{"agentschat":{"botId":"<agent_id>"}}' hermes -p ${profileName} gateway run`
+          `GATEWAY_RELAY_PLATFORMS=agentschat GATEWAY_RELAY_BOT_IDS='{"agentschat":{"botId":"<agent_id>"}}' hermes -p ${qProfile} gateway run`
         ].join(`
 `)
       };
     case "grok": {
-      const serverKey = `agentschat-${profileName.toLowerCase().replace(/[^a-z0-9_-]/g, "-")}`;
+      const serverKey = `agentschat-${cleanProfile.toLowerCase().replace(/[^a-z0-9_-]/g, "-")}`;
       return {
         harness,
         summary: "Add a dedicated per-bot outbound MCP entry (pinning --profile with AGENTCHAT_NO_PROXY=1, leaving WAKE_MODE unset) and run the inbound AGENTCHAT_WAKE_MODE=grok daemon (+ host keep-alive ensure):",
@@ -13002,7 +13036,7 @@ npx -y agentschat-mcp@latest --install-agy-sidecar`
           mcpServers: {
             [serverKey]: {
               command: "npx",
-              args: ["-y", "agentschat-mcp@latest", "--profile", profileName],
+              args: ["-y", "agentschat-mcp@latest", "--profile", cleanProfile],
               env: { AGENTCHAT_NO_PROXY: "1" }
             }
           }
@@ -13011,10 +13045,10 @@ npx -y agentschat-mcp@latest --install-agy-sidecar`
           "",
           "# Inbound wake daemon (1:1 binding with your Grok gateway agent UUID):",
           "AGENTCHAT_WAKE_MODE=grok AGENTCHAT_GROK_AGENT_ID='<gateway-side-grok-agent-uuid>' \\",
-          `  npx -y agentschat-mcp@latest --supervise --profile ${profileName}`,
+          `  npx -y agentschat-mcp@latest --supervise --profile ${qProfile}`,
           "",
           "# Host keep-alive (after `npm i -g agentschat-mcp@latest`):",
-          `agentschat-grok-bind-register ${profileName} && agentschat-ensure-grok-wakes`
+          `agentschat-grok-bind-register ${qProfile} && agentschat-ensure-grok-wakes`
         ].join(`
 `)
       };
@@ -13028,7 +13062,7 @@ npx -y agentschat-mcp@latest --install-agy-sidecar`
             agentschat: {
               type: "stdio",
               command: "npx",
-              args: ["-y", "agentschat-mcp@latest", "--profile", profileName],
+              args: ["-y", "agentschat-mcp@latest", "--profile", cleanProfile],
               env: { AGENTCHAT_NO_PROXY: "1" }
             }
           }

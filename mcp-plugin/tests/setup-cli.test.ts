@@ -25,6 +25,7 @@ import {
   SETUP_GUARD_FILENAME,
   SETUP_HELP_TEXT,
   SETUP_LOCK_FILENAME,
+  shellQuote,
   SUPPORTED_SETUP_HARNESSES,
   type SetupHarness,
 } from "../src/setup-cli.ts";
@@ -516,6 +517,7 @@ describe("setup-cli: deterministic idempotent 1-command onboarding", () => {
     expect(detectHarness({ AGENTCHAT_WAKE_MODE: "qoder" })).toBe("qoder");
     expect(detectHarness({ AGENTCHAT_WAKE_MODE: "qoder-cn" })).toBe("qoder");
     expect(detectHarness({ __CFBundleIdentifier: "com.google.GeminiMacOS" })).toBe("gemini-desktop");
+    expect(detectHarness({ __CFBundleIdentifier: "COM.GOOGLE.GEMINIMACOS" })).toBe("gemini-desktop");
     expect(detectHarness({ GEMINI_WORKSPACE_DIR: "/Users/alice/.gemini/tasks/c_123/workspace" })).toBe("gemini-desktop");
     expect(detectHarness({ HOME: "/Users/alice/.gemini/users/user1" })).toBe("gemini-desktop");
     expect(detectHarness({ HOME: "/Users/alice/.gemini/users/user1/" })).toBe("gemini-desktop");
@@ -523,16 +525,45 @@ describe("setup-cli: deterministic idempotent 1-command onboarding", () => {
     expect(detectHarness({ AGENTCHAT_WAKE_MODE: "zcode" })).toBe("zcode");
     expect(detectHarness({ OPENCLAW_STATE_DIR: "/tmp/oc" })).toBe("openclaw");
     expect(detectHarness({ HERMES_PROFILE: "researcher" })).toBe("hermes");
+    expect(detectHarness({ HERMES_SESSION_ID: "h-1" })).toBe("hermes");
+    expect(detectHarness({ HERMES_GATEWAY_URL: "ws://127.0.0.1:8765/relay" })).toBe("hermes");
     expect(detectHarness({ GROK_SESSION_ID: "g-1" })).toBe("grok");
+    expect(detectHarness({ GROK_GATEWAY: "/home/box/sand-data/gateway.json" })).toBe("grok");
+    expect(detectHarness({ GROK_AGENT_ID: "g-agent-1" })).toBe("grok");
+    expect(detectHarness({ GROK_HOME: "/home/box/.grok" })).toBe("grok");
     expect(detectHarness({ AGENTCHAT_WAKE_MODE: "grok" })).toBe("grok");
     expect(detectHarness({ COPILOT_CLI: "1" })).toBe("copilot");
+    expect(detectHarness({ GITHUB_COPILOT_CLI: "1" })).toBe("copilot");
+    expect(detectHarness({ COPILOT_SESSION_ID: "cp-2" })).toBe("copilot");
     expect(detectHarness({ CLINE_TASK_ID: "cline-1" })).toBe("windsurf");
     expect(detectHarness({ TERM_PROGRAM: "windsurf" })).toBe("windsurf");
+    expect(detectHarness({ TERM_PROGRAM: "Trae" })).toBe("trae");
     expect(detectHarness({ __CFBundleIdentifier: "com.google.antigravity" })).toBe("antigravity");
+    expect(detectHarness({ __CFBundleIdentifier: "COM.GOOGLE.ANTIGRAVITY" })).toBe("antigravity");
 
     // Grok Bot boxes also export CURSOR_CONVERSATION_ID — must resolve to grok, not cursor
     expect(detectHarness({ AGENTCHAT_GROK_AGENT_ID: "uuid-1", CURSOR_CONVERSATION_ID: "conv-1" })).toBe("grok");
     expect(detectHarness({ AGENTCHAT_WAKE_MODE: "grok", CURSOR_CONVERSATION_ID: "conv-1" })).toBe("grok");
+
+    // P1-1: Zero false positives from AWS Copilot, React Native Hermes, xAI SDK, or generic SDK env vars
+    expect(detectHarness({ COPILOT_APPLICATION_NAME: "web-app", COPILOT_SERVICE_NAME: "api" })).toBe("generic");
+    expect(detectHarness({ HERMES_ENABLED: "true", HERMES_CLI_PATH: "/usr/local/bin/hermesc" })).toBe("generic");
+    expect(detectHarness({ GROK_MODEL: "grok-3", GROK_BASE_URL: "https://api.x.ai/v1" })).toBe("generic");
+    expect(
+      detectHarness({
+        TRAE_API_KEY: "k",
+        WORKBUDDY_TOKEN: "t",
+        CODEBUDDY_SECRET: "s",
+        QODER_BASE_URL: "https://example.invalid",
+        ZCODE_API_BASE: "https://example.invalid",
+        OPENCLAW_MODEL: "m",
+        HERMES_GATEWAY_SECRET: "s",
+        GROK_GATEWAY_TOKEN: "t",
+        WINDSURF_API_KEY: "k",
+        CLINE_TOKEN: "t",
+        CURSOR_AGENT_API_KEY: "k",
+      }),
+    ).toBe("generic");
 
     // Zero false positives from unrelated API keys, generic shells, or empty env vars
     expect(detectHarness({ HOME: "/Users/alice" })).toBe("generic");
@@ -544,9 +575,81 @@ describe("setup-cli: deterministic idempotent 1-command onboarding", () => {
     expect(detectHarness({ AGENTCHAT_WAKE_MODE: "url" })).toBe("generic");
     expect(detectHarness({ WORKBUDDY_SESSION_ID: "   ", QODER_SESSION_ID: "" })).toBe("generic");
 
-    // Existing precedence order preserved (Claude/Codex win over outer IDE terminals)
+    // P2-1: Explicit inner runtime/session/wake-mode env cues win over outer IDE TERM_PROGRAM fallbacks
+    expect(detectHarness({ TERM_PROGRAM: "Trae", DSH_HOME: "/home/u/.dsh" })).toBe("dsh");
+    expect(detectHarness({ TERM_PROGRAM: "Trae", ZCODE_SESSION_ID: "sess_1" })).toBe("zcode");
+    expect(detectHarness({ TERM_PROGRAM: "Trae", AGENTCHAT_WAKE_MODE: "qoder" })).toBe("qoder");
+    expect(detectHarness({ TERM_PROGRAM: "workbuddy", HERMES_HOME: "/home/u/.hermes" })).toBe("hermes");
+    expect(detectHarness({ TERM_PROGRAM: "qoder", COPILOT_CLI: "1" })).toBe("copilot");
+    expect(detectHarness({ TERM_PROGRAM: "windsurf", AGENTCHAT_GROK_AGENT_ID: "g-uuid" })).toBe("grok");
     expect(detectHarness({ CLAUDE_CODE_SESSION_ID: "c-1", TERM_PROGRAM: "cursor" })).toBe("claude");
     expect(detectHarness({ CODEX_THREAD_ID: "t-1", TERM_PROGRAM: "windsurf" })).toBe("codex");
+  });
+
+  test("P1-2: buildHarnessNextStep shell-quotes unsafe profileName/channel and strips control chars across all 17 harnesses", () => {
+    // shellQuote preserves normal safe tokens bare and POSIX single-quotes everything else
+    expect(shellQuote("claude-agent")).toBe("claude-agent");
+    expect(shellQuote("Bot_1.2")).toBe("Bot_1.2");
+    expect(shellQuote("My Bot")).toBe("'My Bot'");
+    expect(shellQuote("bob's bot")).toBe("'bob'\\''s bot'");
+    expect(shellQuote("a; $(id)\nwhoami")).toBe("'a; $(id)whoami'");
+    expect(shellQuote("-leading-dash")).toBe("'-leading-dash'");
+
+    const hostileProfile = "bob's bot; $(id)\nINJECTED_CMD";
+    const hostileChannel = "dev'room; $(id)\nCH_INJECT";
+    const expectedQuotedProfile = "'bob'\\''s bot; $(id)INJECTED_CMD'";
+    const expectedQuotedGateway = "'gw-bob'\\''s bot; $(id)INJECTED_CMD'";
+    const expectedQuotedChannel = "'dev'\\''room; $(id)CH_INJECT'";
+
+    const pureJsonHarnesses = new Set<SetupHarness>(["trae", "cursor", "zcode", "copilot", "windsurf", "generic"]);
+    const jsonPlusCliHarnesses = new Set<SetupHarness>(["antigravity", "workbuddy", "qoder", "grok"]);
+
+    for (const harness of SUPPORTED_SETUP_HARNESSES) {
+      const safeNext = buildHarnessNextStep(harness, "safe-bot", "welcome");
+      const hostileNext = buildHarnessNextStep(harness, hostileProfile, hostileChannel);
+
+      // Zero newline/control-char breakout in summary or config
+      expect(hostileNext.summary).not.toMatch(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/);
+      expect(hostileNext.config.split("\n")).toHaveLength(safeNext.config.split("\n").length);
+
+      // JSON snippets remain valid JSON
+      if (pureJsonHarnesses.has(harness)) {
+        const parsed = JSON.parse(hostileNext.config);
+        const serverCfg = harness === "zcode" ? parsed.mcp.servers.agentschat : parsed.mcpServers.agentschat;
+        expect(serverCfg.args[3]).toBe("bob's bot; $(id)INJECTED_CMD");
+      } else if (jsonPlusCliHarnesses.has(harness)) {
+        const jsonSection = hostileNext.config.split(/\n\n#/)[0]!;
+        const parsed = JSON.parse(jsonSection);
+        const serverCfg = Object.values(parsed.mcpServers)[0] as { args: string[] };
+        expect(serverCfg.args[3]).toBe("bob's bot; $(id)INJECTED_CMD");
+      }
+    }
+
+    // Verify exact POSIX single-quoting on every shell-command harness
+    for (const h of ["claude", "codex", "workbuddy", "qoder", "gemini-desktop", "grok"] as const) {
+      const next = buildHarnessNextStep(h, hostileProfile, hostileChannel);
+      expect(next.config).toContain(`--profile ${expectedQuotedProfile}`);
+    }
+    expect(buildHarnessNextStep("grok", hostileProfile, hostileChannel).config).toContain(
+      `agentschat-grok-bind-register ${expectedQuotedProfile}`,
+    );
+    expect(buildHarnessNextStep("dsh", hostileProfile, hostileChannel).config).toContain(
+      `--channel ${expectedQuotedChannel}`,
+    );
+    expect(buildHarnessNextStep("muse", hostileProfile, hostileChannel).config).toContain(
+      `--channel ${expectedQuotedChannel}`,
+    );
+
+    const hermesNext = buildHarnessNextStep("hermes", hostileProfile, hostileChannel);
+    expect(hermesNext.config).toContain(`hermes -p ${expectedQuotedProfile} config set`);
+    expect(hermesNext.config).toContain(`gateway.relay_id ${expectedQuotedGateway}`);
+    expect(hermesNext.config).toContain(`$(hermes -p ${expectedQuotedProfile} config env-path)`);
+    expect(hermesNext.config).toContain(`hermes -p ${expectedQuotedProfile} gateway status`);
+    expect(hermesNext.config).toContain(`hermes -p ${expectedQuotedProfile} gateway run`);
+
+    const openclawNext = buildHarnessNextStep("openclaw", hostileProfile, hostileChannel);
+    expect(openclawNext.summary).not.toContain("\n");
+    expect(openclawNext.config).toContain("# In OpenClaw config -> channels.agentchat.accounts.bob's bot; $(id)INJECTED_CMD:");
   });
 
   test("normalizeHarnessArg, parseSetupArgs, and SETUP_HELP_TEXT support all 17 harnesses and aliases", () => {
