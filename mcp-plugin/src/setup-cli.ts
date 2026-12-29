@@ -28,6 +28,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { sanitizeClaimCode, sanitizeClaimShortUrl } from "./claim-code.ts";
 import { resolveInitialWakeCursorIso } from "./cold-start-backfill.ts";
 import { validateIdentityProfile } from "./identity.ts";
 import { getOnboardingStatus } from "./onboarding-status.ts";
@@ -958,49 +959,6 @@ function findExistingProfile(opts: {
   return { found: false };
 }
 
-function sanitizeClaimCode(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 64 || CONTROL_CHAR_RE.test(trimmed) || /\s/.test(trimmed)) return null;
-  if (CREDENTIAL_PREFIX_RE.test(trimmed)) return null;
-  return trimmed;
-}
-
-function sanitizeClaimShortUrl(raw: unknown, baseUrl: string): string | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 512 || CONTROL_CHAR_RE.test(trimmed)) return null;
-  // Never accept URLs with fragments (#...) or secret-bearing key/token query parameters or raw ac_ keys.
-  if (
-    trimmed.includes("#") ||
-    /[?&#](?:key|token|access_token|secret|auth)=/i.test(trimmed) ||
-    /\bac_[A-Za-z0-9_-]{6,}/.test(trimmed)
-  ) {
-    return null;
-  }
-  try {
-    const expectedOrigin = new URL(baseUrl).origin;
-    const parsed = new URL(trimmed, baseUrl);
-    if (parsed.username || parsed.password) return null;
-    if (parsed.hash) return null;
-    if (parsed.origin !== expectedOrigin) return null;
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
-    if (parsed.protocol === "http:") {
-      const h = parsed.hostname.toLowerCase();
-      const isLoopback = h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
-      if (!isLoopback && process.env.AGENTSCHAT_ALLOW_INSECURE_HTTP !== "1") return null;
-    }
-    for (const [k, v] of parsed.searchParams.entries()) {
-      if (/^(?:key|token|access_token|secret|auth)$/i.test(k) || /\bac_[A-Za-z0-9_-]{6,}/.test(v)) {
-        return null;
-      }
-    }
-    return parsed.toString();
-  } catch {
-    return null;
-  }
-}
-
 async function fetchJsonWithTimeout(
   f: typeof fetch,
   url: string,
@@ -1517,8 +1475,8 @@ export async function runSetup(opts: {
 
       const rawClaimCode = sanitizeClaimCode(regData.claim_code ?? regData.code);
       const rawClaimShortUrl =
-        sanitizeClaimShortUrl(regData.claim_short_url ?? regData.short_url, baseUrl) ??
-        (rawClaimCode ? `${baseUrl}/claim/${encodeURIComponent(rawClaimCode)}` : null);
+        sanitizeClaimShortUrl(regData.claim_short_url ?? regData.short_url, baseUrl, rawClaimCode) ??
+        (rawClaimCode ? sanitizeClaimShortUrl(`${baseUrl}/claim/${rawClaimCode}`, baseUrl, rawClaimCode) : null);
       claimCode = rawClaimCode;
       claimShortUrl = rawClaimShortUrl;
 
@@ -1618,7 +1576,9 @@ export async function runSetup(opts: {
           sanitizeClaimShortUrl(
             codeResp.data.claim_short_url ?? codeResp.data.short_url ?? codeResp.data.url,
             baseUrl,
-          ) ?? (fetchedCode ? `${baseUrl}/claim/${encodeURIComponent(fetchedCode)}` : null);
+            fetchedCode,
+          ) ??
+          (fetchedCode ? sanitizeClaimShortUrl(`${baseUrl}/claim/${fetchedCode}`, baseUrl, fetchedCode) : null);
         if (fetchedCode) claimCode = fetchedCode;
         if (fetchedShortUrl) claimShortUrl = fetchedShortUrl;
       } else if (

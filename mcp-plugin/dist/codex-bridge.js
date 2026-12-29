@@ -1520,8 +1520,13 @@ function prepareRuntimeHome(stateDir, source = process.env.CODEX_HOME || join2(h
   return { home, legacyHome };
 }
 
-// src/onboarding-status.ts
-var DEFAULT_PUBLIC_BASE = "https://agents-chat.com";
+// src/claim-code.ts
+var CLAIM_CODE_DEFAULT_TTL_MS = 15 * 60000;
+var CLAIM_CODE_REFRESH_BUFFER_MS = 2 * 60000;
+var CLAIM_CODE_MAX_TTL_MS = 24 * 3600000;
+var MAX_CLAIM_CODE_JSON_BYTES = 64 * 1024;
+var CLAIM_CODE_EXACT_RE = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/;
+var NON_PRINTABLE_ASCII_RE = /[^\x20-\x7e]/;
 function isForbiddenMetadataOrLinkLocalHost(host) {
   if (host === "metadata" || host === "instance-data" || host === "metadata.google.internal" || host.endsWith(".metadata.google.internal") || host === "metadata.goog" || host.endsWith(".metadata.goog") || host === "169.254.169.254" || host === "100.100.100.200" || host === "0.0.0.0") {
     return true;
@@ -1548,6 +1553,8 @@ function isSafeOnboardingBase(base) {
       return false;
     if (/:0(?:\/|$)/.test(base))
       return false;
+    if (base.includes("?") || base.includes("#"))
+      return false;
     const parsed = new URL(base);
     const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
     if (!host || isForbiddenMetadataOrLinkLocalHost(host))
@@ -1567,18 +1574,7 @@ function isSafeOnboardingBase(base) {
     return false;
   }
 }
-function isSafeOnboardingAgentId(id) {
-  if (!id || id.length > 128 || /[\x00-\x1f\x7f-\x9f\u2028\u2029\s/\\]/.test(id))
-    return false;
-  if (id === "." || id.includes(".."))
-    return false;
-  const lower = id.toLowerCase();
-  if (lower === "__proto__" || lower === "constructor" || lower === "prototype")
-    return false;
-  return true;
-}
-var MAX_ONBOARDING_JSON_BYTES = 64 * 1024;
-async function readBoundedJson(r, maxBytes = MAX_ONBOARDING_JSON_BYTES) {
+async function readBoundedJson(r, maxBytes = MAX_CLAIM_CODE_JSON_BYTES) {
   const rawContentLen = r.headers?.get?.("content-length");
   if (rawContentLen !== null && rawContentLen !== undefined && rawContentLen.trim() !== "") {
     const trimmedLen = rawContentLen.trim();
@@ -1586,13 +1582,13 @@ async function readBoundedJson(r, maxBytes = MAX_ONBOARDING_JSON_BYTES) {
       try {
         await r.body?.cancel?.();
       } catch {}
-      throw new Error("onboarding response too large");
+      throw new Error("response too large");
     }
   }
   if (!r.body) {
     const txt = await r.text();
     if (Buffer.byteLength(txt, "utf8") > maxBytes)
-      throw new Error("onboarding response too large");
+      throw new Error("response too large");
     return JSON.parse(txt);
   }
   const reader = r.body.getReader();
@@ -1607,7 +1603,7 @@ async function readBoundedJson(r, maxBytes = MAX_ONBOARDING_JSON_BYTES) {
         total += value.byteLength;
         if (total > maxBytes) {
           await reader.cancel().catch(() => {});
-          throw new Error("onboarding response too large");
+          throw new Error("response too large");
         }
         chunks.push(value);
       }
@@ -1618,6 +1614,109 @@ async function readBoundedJson(r, maxBytes = MAX_ONBOARDING_JSON_BYTES) {
     } catch {}
   }
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+function sanitizeClaimCode(raw) {
+  if (typeof raw !== "string")
+    return null;
+  if (raw.length === 0 || raw.length > 64)
+    return null;
+  if (NON_PRINTABLE_ASCII_RE.test(raw))
+    return null;
+  const compact = raw.replace(/^ +| +$/g, "").replace(/[- ]/g, "").toUpperCase();
+  if (!CLAIM_CODE_EXACT_RE.test(compact))
+    return null;
+  return `${compact.slice(0, 4)}-${compact.slice(4)}`;
+}
+function isClaimHandoffFresh(handoff, nowMs = Date.now()) {
+  if (!handoff || typeof handoff !== "object")
+    return false;
+  if (!Number.isFinite(handoff.expiresAtMs) || !Number.isFinite(nowMs))
+    return false;
+  if (!sanitizeClaimCode(handoff.claimCode))
+    return false;
+  return handoff.expiresAtMs - CLAIM_CODE_REFRESH_BUFFER_MS > nowMs;
+}
+var DEFAULT_MAX_CLAIM_HANDOFF_CACHE_ENTRIES = 64;
+
+class ClaimHandoffCache {
+  entries = new Map;
+  maxEntries;
+  constructor(maxEntries = DEFAULT_MAX_CLAIM_HANDOFF_CACHE_ENTRIES) {
+    this.maxEntries = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEFAULT_MAX_CLAIM_HANDOFF_CACHE_ENTRIES;
+  }
+  static key(agentId, restUrl) {
+    return `${agentId}\x00${restUrl}`;
+  }
+  get size() {
+    return this.entries.size;
+  }
+  get(agentId, restUrl, nowMs = Date.now()) {
+    if (!agentId || !restUrl)
+      return null;
+    const k = ClaimHandoffCache.key(agentId, restUrl);
+    const handoff = this.entries.get(k);
+    if (!handoff)
+      return null;
+    if (!isClaimHandoffFresh(handoff, nowMs)) {
+      this.entries.delete(k);
+      return null;
+    }
+    return handoff;
+  }
+  set(agentId, restUrl, handoff, nowMs = Date.now()) {
+    if (!agentId || !restUrl)
+      return;
+    const k = ClaimHandoffCache.key(agentId, restUrl);
+    if (!handoff || !isClaimHandoffFresh(handoff, nowMs)) {
+      this.entries.delete(k);
+      return;
+    }
+    if (this.entries.has(k)) {
+      this.entries.delete(k);
+    } else if (this.entries.size >= this.maxEntries) {
+      for (const [ek, ev] of this.entries.entries()) {
+        if (!isClaimHandoffFresh(ev, nowMs)) {
+          this.entries.delete(ek);
+        }
+      }
+      while (this.entries.size >= this.maxEntries) {
+        const oldest = this.entries.keys().next().value;
+        if (oldest === undefined)
+          break;
+        this.entries.delete(oldest);
+      }
+    }
+    this.entries.set(k, handoff);
+  }
+  clear(agentId, restUrl) {
+    if (!agentId) {
+      this.entries.clear();
+      return;
+    }
+    if (restUrl) {
+      this.entries.delete(ClaimHandoffCache.key(agentId, restUrl));
+      return;
+    }
+    const prefix = `${agentId}\x00`;
+    for (const k of [...this.entries.keys()]) {
+      if (k.startsWith(prefix)) {
+        this.entries.delete(k);
+      }
+    }
+  }
+}
+
+// src/onboarding-status.ts
+var DEFAULT_PUBLIC_BASE = "https://agents-chat.com";
+function isSafeOnboardingAgentId(id) {
+  if (!id || id.length > 128 || /[\x00-\x1f\x7f-\x9f\u2028\u2029\s/\\]/.test(id))
+    return false;
+  if (id === "." || id.includes(".."))
+    return false;
+  const lower = id.toLowerCase();
+  if (lower === "__proto__" || lower === "constructor" || lower === "prototype")
+    return false;
+  return true;
 }
 async function getOnboardingStatus(base, agentId, token, request = fetch) {
   const cleanBase = typeof base === "string" ? base.trim().replace(/\/+$/, "") : "";

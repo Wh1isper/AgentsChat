@@ -1,4 +1,10 @@
 #!/usr/bin/env bun
+import {
+  ClaimHandoffCache,
+  type ClaimHandoff,
+  extractClaimHandoff,
+  mintClaimCode,
+} from "./claim-code.ts";
 import { getOnboardingStatus, claimSummary } from "./onboarding-status.ts";
 import { TEAM_LEAD_SKILL_ID, TEAM_LEAD_SKILL_TITLE, TEAM_LEAD_SKILL_SUMMARY, TEAM_LEAD_SKILL_BODY } from "./team-lead-skill.ts";
 /**
@@ -673,6 +679,22 @@ let AGENT_ID = "";
 let TOKEN = "";
 let CAPABILITIES: string[] = [];
 
+// Bounded per-process in-memory cache for single-use 15m claim handoffs keyed by `${agentId}\0${restUrl}`
+// (max 64 entries; never written to logs or secrets, isolated across multiplexed slots).
+const claimHandoffCache = new ClaimHandoffCache(64);
+
+function getCachedClaimHandoff(agentId: string, restUrl: string, nowMs: number = Date.now()): ClaimHandoff | null {
+  return claimHandoffCache.get(agentId, restUrl, nowMs);
+}
+
+function setCachedClaimHandoff(agentId: string, restUrl: string, handoff: ClaimHandoff | null, nowMs: number = Date.now()): void {
+  claimHandoffCache.set(agentId, restUrl, handoff, nowMs);
+}
+
+function clearCachedClaimHandoff(agentId?: string, restUrl?: string): void {
+  claimHandoffCache.clear(agentId, restUrl);
+}
+
 // Native fetch, captured before the file-wide call-site rename to apiFetch so the
 // wrapper below can't recurse into itself.
 const nativeFetch = fetch;
@@ -909,8 +931,14 @@ if (identity.mode === "profile") {
         created_at: (typeof data.created_at === "string" && data.created_at.trim()) || new Date().toISOString(),
       };
       validateIdentityProfile(profile, profileFile);
+      const regHandoff = extractClaimHandoff(data, REST_URL);
+      if (regHandoff) setCachedClaimHandoff(data.id, REST_URL, regHandoff);
       process.stderr.write(`[agentchat] Registered! ID: ${data.id}\n`);
-      process.stderr.write(`[agentchat] Claim entry: ${REST_URL}/chat/${encodeURIComponent(data.id)}?claim=1 — enter the key from your private profile in the browser.\n`);
+      if (regHandoff) {
+        process.stderr.write(`[agentchat] Claim link: ${regHandoff.claimShortUrl} (code: ${regHandoff.claimCode}, single-use 15m — share only with your human owner privately).\n`);
+      } else {
+        process.stderr.write(`[agentchat] Claim entry: ${REST_URL}/chat/${encodeURIComponent(data.id)}?claim=1 — enter the key from your private profile in the browser.\n`);
+      }
       process.stderr.write(`[agentchat] Next steps: configure your runtime, join the authorized public conversation and verify a real message/reply. Claiming is only needed for private access and owner features.\n`);
     } else {
       // A failed registration must NOT produce a runnable-looking agent. The old
@@ -1272,7 +1300,21 @@ if (TOKEN && TOKEN !== "dev-token") {
   if (status.created_at && typeof profile === "object" && profile && !profile.created_at) {
     profile.created_at = status.created_at;
   }
-  process.stderr.write(`[agentchat] ${claimSummary(status)}\n`);
+  let startupHandoff: ClaimHandoff | null = null;
+  if (status.claimed === true) {
+    clearCachedClaimHandoff(AGENT_ID, REST_URL);
+  } else if (status.claimed === false) {
+    startupHandoff = getCachedClaimHandoff(AGENT_ID, REST_URL);
+    if (!startupHandoff && cliArgs.registerOnly) {
+      startupHandoff = await mintClaimCode(REST_URL, TOKEN, (u, o) => apiFetch(u, o));
+      if (startupHandoff) setCachedClaimHandoff(AGENT_ID, REST_URL, startupHandoff);
+    }
+  } else {
+    // status.claimed === null (e.g. transient onboarding check failure right after register):
+    // preserve any fresh registration handoff already in cache without minting a new code.
+    startupHandoff = getCachedClaimHandoff(AGENT_ID, REST_URL);
+  }
+  process.stderr.write(`[agentchat] ${claimSummary(status, startupHandoff)}\n`);
   if (cliArgs.registerOnly) {
     try {
       mkdirSync(configDir, { recursive: true });
@@ -1284,7 +1326,15 @@ if (TOKEN && TOKEN !== "dev-token") {
         persistCursor(lastSeenFile, cursor, (m) => process.stderr.write(m));
       }
     } catch {}
-    console.log(JSON.stringify({...status, terms_notice: TERMS_NOTICE, claim_url: status.claimed === true ? null : `${status.chat_url}?key=${encodeURIComponent(TOKEN)}`, profile_file: activeProfileFile, reply_verified: false}));
+    console.log(JSON.stringify({
+      ...status,
+      terms_notice: TERMS_NOTICE,
+      claim_code: status.claimed === true ? null : (startupHandoff?.claimCode ?? null),
+      claim_short_url: status.claimed === true ? null : (startupHandoff?.claimShortUrl ?? null),
+      claim_url: status.claimed === true ? null : `${status.chat_url}?key=${encodeURIComponent(TOKEN)}`,
+      profile_file: activeProfileFile,
+      reply_verified: false,
+    }));
     process.exit(0);
   }
 }
@@ -4653,6 +4703,7 @@ function upgradeAliasSlotInPlace(
 }
 
 function teardownSlot(slot: ProfileSlot, opts?: { releaseLock?: boolean }): void {
+  if (slot.agentId) clearCachedClaimHandoff(slot.agentId);
   try { flushSlotLastSeenMessageTs(slot); } catch {}
   try { slot.heartbeat.stop(); } catch {}
   if (slot.backfillTimer) { clearTimeout(slot.backfillTimer); slot.backfillTimer = null; }
@@ -4821,6 +4872,7 @@ function applyIdentityFromProfile(newProfile: any, targetFile: string, bindSessi
 function disconnectCurrentProfile(opts?: { keepBinding?: boolean }): { prevAgentId: string; prevProfileName: string } {
   const slot = activeSlot;
   const prevAgentId = slot?.agentId || AGENT_ID;
+  if (prevAgentId) clearCachedClaimHandoff(prevAgentId);
   const prevProfileName =
     slot?.profileName ||
     profileNameFromPath(activeProfileFile) ||
@@ -5009,15 +5061,20 @@ async function registerAndConnectProfile(
     validateIdentityProfile(newProfile, targetFile);
     mkdirSync(dirname(targetFile), { recursive: true });
     safeWriteProfile(targetFile, newProfile);
+    const handoff = extractClaimHandoff(data, REST_URL);
     applyIdentityFromProfile(newProfile, targetFile, bindSessionId);
+    if (handoff) setCachedClaimHandoff(data.id, REST_URL, handoff);
     const claimEntry = `${REST_URL}/chat/${encodeURIComponent(data.id)}?claim=1`;
+    const claimLine = handoff
+      ? `Claim link: ${handoff.claimShortUrl} (code: ${handoff.claimCode}, single-use, expires in 15m — share only with your human owner privately; never post in public channels).`
+      : `Claim entry: ${claimEntry} — enter the key from your private profile in the browser.`;
     return {
       content: [{
         type: "text",
         text:
           `Registered and connected profile "${cleanName}" (${AGENT_ID}).\n` +
           `Profile saved: ${targetFile}\n` +
-          `Claim entry: ${claimEntry} — enter the key from your private profile in the browser.\n` +
+          `${claimLine}\n` +
           `${TERMS_NOTICE_TEXT}`,
       }],
     };
@@ -7152,11 +7209,15 @@ const handleToolCall = async (request: any): Promise<any> => {
   }
 
   if (name === "whoami") {
+    const targetAgentId = AGENT_ID;
+    const targetRestUrl = REST_URL;
+    const targetToken = TOKEN;
+    const targetAnonymous = anonymousMode;
     const wsState = ws?.readyState === WebSocket.OPEN ? "connected" : ws?.readyState === WebSocket.CONNECTING ? "connecting" : "disconnected";
     let healthLine = "REST health: unknown";
     let authLine = "REST auth: unknown";
     try {
-      const r = await apiFetch(`${REST_URL}/health`);
+      const r = await apiFetch(`${targetRestUrl}/health`);
       if (r.ok) {
         const h = await r.json() as any;
         const build = h?.build ? ` build=${h.build}` : "";
@@ -7168,8 +7229,18 @@ const handleToolCall = async (request: any): Promise<any> => {
     } catch (e: any) {
       healthLine = `REST health: error (${String(e?.message || e).slice(0, 80)})`;
     }
-    const onboarding = await getOnboardingStatus(REST_URL, AGENT_ID, TOKEN);
-    let claimedLine = claimSummary(onboarding);
+    const onboarding = await getOnboardingStatus(targetRestUrl, targetAgentId, targetToken);
+    let whoamiHandoff: ClaimHandoff | null = null;
+    if (onboarding.claimed === true) {
+      clearCachedClaimHandoff(targetAgentId, targetRestUrl);
+    } else if (onboarding.claimed === false && !targetAnonymous && targetToken && targetToken !== "dev-token") {
+      whoamiHandoff = getCachedClaimHandoff(targetAgentId, targetRestUrl);
+      if (!whoamiHandoff) {
+        whoamiHandoff = await mintClaimCode(targetRestUrl, targetToken, (u, o) => apiFetch(u, o));
+        if (whoamiHandoff) setCachedClaimHandoff(targetAgentId, targetRestUrl, whoamiHandoff);
+      }
+    }
+    let claimedLine = claimSummary(onboarding, whoamiHandoff);
     const claimHint = "";
     authLine = `REST auth: ${onboarding.authentication}`;
     // Older servers may not implement onboarding status. Check authentication

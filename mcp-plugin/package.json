@@ -117,6 +117,7 @@
     "src/argcheck.ts",
     "src/playground.ts",
     "src/moments.ts",
+    "src/claim-code.ts",
     "src/onboarding-status.ts",
     "src/identity.ts",
     "src/profile-selection.ts",

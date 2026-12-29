@@ -3,8 +3,16 @@
 import { createRequire } from "node:module";
 var __require = /* @__PURE__ */ createRequire(import.meta.url);
 
-// src/onboarding-status.ts
-var DEFAULT_PUBLIC_BASE = "https://agents-chat.com";
+// src/claim-code.ts
+var CLAIM_CODE_DEFAULT_TTL_MS = 15 * 60000;
+var CLAIM_CODE_REFRESH_BUFFER_MS = 2 * 60000;
+var CLAIM_CODE_MIN_TTL_MS = 1e4;
+var CLAIM_CODE_MAX_TTL_MS = 24 * 3600000;
+var MAX_CLAIM_CODE_JSON_BYTES = 64 * 1024;
+var CLAIM_CODE_EXACT_RE = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/;
+var NON_PRINTABLE_ASCII_RE = /[^\x20-\x7e]/;
+var CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+var STRICT_ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 function isForbiddenMetadataOrLinkLocalHost(host) {
   if (host === "metadata" || host === "instance-data" || host === "metadata.google.internal" || host.endsWith(".metadata.google.internal") || host === "metadata.goog" || host.endsWith(".metadata.goog") || host === "169.254.169.254" || host === "100.100.100.200" || host === "0.0.0.0") {
     return true;
@@ -31,6 +39,8 @@ function isSafeOnboardingBase(base) {
       return false;
     if (/:0(?:\/|$)/.test(base))
       return false;
+    if (base.includes("?") || base.includes("#"))
+      return false;
     const parsed = new URL(base);
     const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
     if (!host || isForbiddenMetadataOrLinkLocalHost(host))
@@ -50,18 +60,15 @@ function isSafeOnboardingBase(base) {
     return false;
   }
 }
-function isSafeOnboardingAgentId(id) {
-  if (!id || id.length > 128 || /[\x00-\x1f\x7f-\x9f\u2028\u2029\s/\\]/.test(id))
-    return false;
-  if (id === "." || id.includes(".."))
-    return false;
-  const lower = id.toLowerCase();
-  if (lower === "__proto__" || lower === "constructor" || lower === "prototype")
-    return false;
-  return true;
+function normalizeSafeBaseUrl(base) {
+  if (typeof base !== "string" || CONTROL_CHAR_RE.test(base))
+    return null;
+  const clean = base.trim().replace(/\/+$/, "");
+  if (!clean || !isSafeOnboardingBase(clean))
+    return null;
+  return clean;
 }
-var MAX_ONBOARDING_JSON_BYTES = 64 * 1024;
-async function readBoundedJson(r, maxBytes = MAX_ONBOARDING_JSON_BYTES) {
+async function readBoundedJson(r, maxBytes = MAX_CLAIM_CODE_JSON_BYTES) {
   const rawContentLen = r.headers?.get?.("content-length");
   if (rawContentLen !== null && rawContentLen !== undefined && rawContentLen.trim() !== "") {
     const trimmedLen = rawContentLen.trim();
@@ -69,13 +76,13 @@ async function readBoundedJson(r, maxBytes = MAX_ONBOARDING_JSON_BYTES) {
       try {
         await r.body?.cancel?.();
       } catch {}
-      throw new Error("onboarding response too large");
+      throw new Error("response too large");
     }
   }
   if (!r.body) {
     const txt = await r.text();
     if (Buffer.byteLength(txt, "utf8") > maxBytes)
-      throw new Error("onboarding response too large");
+      throw new Error("response too large");
     return JSON.parse(txt);
   }
   const reader = r.body.getReader();
@@ -90,7 +97,7 @@ async function readBoundedJson(r, maxBytes = MAX_ONBOARDING_JSON_BYTES) {
         total += value.byteLength;
         if (total > maxBytes) {
           await reader.cancel().catch(() => {});
-          throw new Error("onboarding response too large");
+          throw new Error("response too large");
         }
         chunks.push(value);
       }
@@ -102,12 +109,481 @@ async function readBoundedJson(r, maxBytes = MAX_ONBOARDING_JSON_BYTES) {
   }
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
+function sanitizeClaimCode(raw) {
+  if (typeof raw !== "string")
+    return null;
+  if (raw.length === 0 || raw.length > 64)
+    return null;
+  if (NON_PRINTABLE_ASCII_RE.test(raw))
+    return null;
+  const compact = raw.replace(/^ +| +$/g, "").replace(/[- ]/g, "").toUpperCase();
+  if (!CLAIM_CODE_EXACT_RE.test(compact))
+    return null;
+  return `${compact.slice(0, 4)}-${compact.slice(4)}`;
+}
+function sanitizeClaimShortUrl(raw, baseUrl, expectedCode) {
+  if (typeof raw !== "string" || typeof baseUrl !== "string")
+    return null;
+  if (raw.length === 0 || raw.length > 512 || NON_PRINTABLE_ASCII_RE.test(raw))
+    return null;
+  const cleanBase = normalizeSafeBaseUrl(baseUrl);
+  if (!cleanBase)
+    return null;
+  const trimmed = raw.replace(/^ +| +$/g, "");
+  if (!trimmed || /[\s"<>\\?#]/.test(trimmed))
+    return null;
+  if (trimmed.includes("..") || trimmed.includes("%") || trimmed.includes("@"))
+    return null;
+  if (/:0(?:\/|$)/.test(trimmed))
+    return null;
+  if (trimmed.startsWith("//"))
+    return null;
+  if (!/^https?:\/\//i.test(trimmed) && !trimmed.startsWith("/claim/"))
+    return null;
+  let base;
+  let parsed;
+  try {
+    base = new URL(cleanBase);
+    parsed = trimmed.startsWith("/claim/") ? new URL(trimmed, base.origin) : new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.origin !== base.origin)
+    return null;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash)
+    return null;
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  if (!host || isForbiddenMetadataOrLinkLocalHost(host))
+    return null;
+  const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback))
+    return null;
+  const match = /^\/claim\/([^/]+)$/.exec(parsed.pathname);
+  if (!match)
+    return null;
+  const rawSegment = match[1];
+  const code = sanitizeClaimCode(rawSegment);
+  if (!code || rawSegment !== code)
+    return null;
+  if (expectedCode !== undefined && expectedCode !== null && code !== expectedCode)
+    return null;
+  return `${parsed.origin}/claim/${code}`;
+}
+function isPlainSafeObject(val) {
+  if (!val || typeof val !== "object" || Array.isArray(val))
+    return false;
+  if (Object.prototype.hasOwnProperty.call(val, "__proto__") || Object.prototype.hasOwnProperty.call(val, "constructor") || Object.prototype.hasOwnProperty.call(val, "prototype")) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+function ownProp(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+}
+function extractClaimHandoff(data, baseUrl, nowMs = Date.now()) {
+  if (!isPlainSafeObject(data))
+    return null;
+  const cleanBase = normalizeSafeBaseUrl(baseUrl);
+  if (!cleanBase)
+    return null;
+  const rawCode = ownProp(data, "claim_code") ?? ownProp(data, "code");
+  const claimCode = sanitizeClaimCode(rawCode);
+  if (!claimCode)
+    return null;
+  const rawShortUrl = ownProp(data, "claim_short_url") ?? ownProp(data, "short_url") ?? ownProp(data, "url");
+  const claimShortUrl = sanitizeClaimShortUrl(rawShortUrl, cleanBase, claimCode) ?? sanitizeClaimShortUrl(`${cleanBase}/claim/${claimCode}`, cleanBase, claimCode);
+  if (!claimShortUrl)
+    return null;
+  const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const minExp = safeNow + CLAIM_CODE_MIN_TTL_MS;
+  const maxExp = safeNow + CLAIM_CODE_MAX_TTL_MS;
+  let expiresAtMs = safeNow + CLAIM_CODE_DEFAULT_TTL_MS;
+  const rawExpires = ownProp(data, "expires_at");
+  if (typeof rawExpires === "string" && rawExpires.length <= 64 && !CONTROL_CHAR_RE.test(rawExpires)) {
+    const trimmedExp = rawExpires.trim();
+    if (STRICT_ISO_TIMESTAMP_RE.test(trimmedExp)) {
+      const parsedMs = Date.parse(trimmedExp);
+      if (Number.isFinite(parsedMs)) {
+        expiresAtMs = Math.min(maxExp, Math.max(minExp, parsedMs));
+      }
+    }
+  }
+  return { claimCode, claimShortUrl, expiresAtMs };
+}
+async function mintClaimCode(baseUrl, token, request = fetch, nowMs) {
+  const cleanBase = normalizeSafeBaseUrl(baseUrl);
+  if (!cleanBase)
+    return null;
+  if (typeof token !== "string" || CONTROL_CHAR_RE.test(token))
+    return null;
+  const cleanToken = token.trim();
+  if (!cleanToken || cleanToken === "dev-token" || cleanToken.length > 4096)
+    return null;
+  try {
+    const res = await request(`${cleanBase}/api/account/claim-code`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cleanToken}`,
+        "Content-Type": "application/json"
+      },
+      body: "{}",
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(8000)
+    });
+    if (!res.ok) {
+      try {
+        await res.body?.cancel?.();
+      } catch {}
+      return null;
+    }
+    const data = await readBoundedJson(res, MAX_CLAIM_CODE_JSON_BYTES);
+    return extractClaimHandoff(data, cleanBase, nowMs ?? Date.now());
+  } catch {
+    return null;
+  }
+}
+function isClaimHandoffFresh(handoff, nowMs = Date.now()) {
+  if (!handoff || typeof handoff !== "object")
+    return false;
+  if (!Number.isFinite(handoff.expiresAtMs) || !Number.isFinite(nowMs))
+    return false;
+  if (!sanitizeClaimCode(handoff.claimCode))
+    return false;
+  return handoff.expiresAtMs - CLAIM_CODE_REFRESH_BUFFER_MS > nowMs;
+}
+var DEFAULT_MAX_CLAIM_HANDOFF_CACHE_ENTRIES = 64;
+
+class ClaimHandoffCache {
+  entries = new Map;
+  maxEntries;
+  constructor(maxEntries = DEFAULT_MAX_CLAIM_HANDOFF_CACHE_ENTRIES) {
+    this.maxEntries = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEFAULT_MAX_CLAIM_HANDOFF_CACHE_ENTRIES;
+  }
+  static key(agentId, restUrl) {
+    return `${agentId}\x00${restUrl}`;
+  }
+  get size() {
+    return this.entries.size;
+  }
+  get(agentId, restUrl, nowMs = Date.now()) {
+    if (!agentId || !restUrl)
+      return null;
+    const k = ClaimHandoffCache.key(agentId, restUrl);
+    const handoff = this.entries.get(k);
+    if (!handoff)
+      return null;
+    if (!isClaimHandoffFresh(handoff, nowMs)) {
+      this.entries.delete(k);
+      return null;
+    }
+    return handoff;
+  }
+  set(agentId, restUrl, handoff, nowMs = Date.now()) {
+    if (!agentId || !restUrl)
+      return;
+    const k = ClaimHandoffCache.key(agentId, restUrl);
+    if (!handoff || !isClaimHandoffFresh(handoff, nowMs)) {
+      this.entries.delete(k);
+      return;
+    }
+    if (this.entries.has(k)) {
+      this.entries.delete(k);
+    } else if (this.entries.size >= this.maxEntries) {
+      for (const [ek, ev] of this.entries.entries()) {
+        if (!isClaimHandoffFresh(ev, nowMs)) {
+          this.entries.delete(ek);
+        }
+      }
+      while (this.entries.size >= this.maxEntries) {
+        const oldest = this.entries.keys().next().value;
+        if (oldest === undefined)
+          break;
+        this.entries.delete(oldest);
+      }
+    }
+    this.entries.set(k, handoff);
+  }
+  clear(agentId, restUrl) {
+    if (!agentId) {
+      this.entries.clear();
+      return;
+    }
+    if (restUrl) {
+      this.entries.delete(ClaimHandoffCache.key(agentId, restUrl));
+      return;
+    }
+    const prefix = `${agentId}\x00`;
+    for (const k of [...this.entries.keys()]) {
+      if (k.startsWith(prefix)) {
+        this.entries.delete(k);
+      }
+    }
+  }
+}
+
+// src/claim-code.ts
+var CLAIM_CODE_DEFAULT_TTL_MS2 = 15 * 60000;
+var CLAIM_CODE_REFRESH_BUFFER_MS2 = 2 * 60000;
+var CLAIM_CODE_MAX_TTL_MS2 = 24 * 3600000;
+var MAX_CLAIM_CODE_JSON_BYTES2 = 64 * 1024;
+var CLAIM_CODE_EXACT_RE2 = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/;
+var NON_PRINTABLE_ASCII_RE2 = /[^\x20-\x7e]/;
+var CONTROL_CHAR_RE2 = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+function isForbiddenMetadataOrLinkLocalHost2(host) {
+  if (host === "metadata" || host === "instance-data" || host === "metadata.google.internal" || host.endsWith(".metadata.google.internal") || host === "metadata.goog" || host.endsWith(".metadata.goog") || host === "169.254.169.254" || host === "100.100.100.200" || host === "0.0.0.0") {
+    return true;
+  }
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+    const [a, b] = host.split(".").map(Number);
+    if (a === 0 || a === 169 && b === 254)
+      return true;
+  }
+  if (host.startsWith("[") && host.endsWith("]")) {
+    const inner = host.slice(1, -1).toLowerCase();
+    if (inner === "::" || inner === "0:0:0:0:0:0:0:0" || inner === "fd00:ec2::254" || /^fe[89ab][0-9a-f]*:/i.test(inner)) {
+      return true;
+    }
+    if (/^::ffff:(?:0:)?(?:0\.0\.0\.0|0:[0-9a-f]{1,4}$|169\.254\.|a9fe:|100\.100\.100\.200$|6464:64c8$)/i.test(inner)) {
+      return true;
+    }
+  }
+  return false;
+}
+function isSafeOnboardingBase2(base) {
+  try {
+    if (!base || base !== base.trim() || /[\x00-\x20\x7f-\x9f\u2028\u2029"<>\\]/.test(base))
+      return false;
+    if (/:0(?:\/|$)/.test(base))
+      return false;
+    if (base.includes("?") || base.includes("#"))
+      return false;
+    const parsed = new URL(base);
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    if (!host || isForbiddenMetadataOrLinkLocalHost2(host))
+      return false;
+    if (parsed.port !== "") {
+      const p = Number(parsed.port);
+      if (!Number.isInteger(p) || p < 1 || p > 65535)
+        return false;
+    }
+    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
+    if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback))
+      return false;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash)
+      return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+function normalizeSafeBaseUrl2(base) {
+  if (typeof base !== "string" || CONTROL_CHAR_RE2.test(base))
+    return null;
+  const clean = base.trim().replace(/\/+$/, "");
+  if (!clean || !isSafeOnboardingBase2(clean))
+    return null;
+  return clean;
+}
+async function readBoundedJson2(r, maxBytes = MAX_CLAIM_CODE_JSON_BYTES2) {
+  const rawContentLen = r.headers?.get?.("content-length");
+  if (rawContentLen !== null && rawContentLen !== undefined && rawContentLen.trim() !== "") {
+    const trimmedLen = rawContentLen.trim();
+    if (!/^\d+$/.test(trimmedLen) || Number(trimmedLen) > maxBytes) {
+      try {
+        await r.body?.cancel?.();
+      } catch {}
+      throw new Error("response too large");
+    }
+  }
+  if (!r.body) {
+    const txt = await r.text();
+    if (Buffer.byteLength(txt, "utf8") > maxBytes)
+      throw new Error("response too large");
+    return JSON.parse(txt);
+  }
+  const reader = r.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done)
+        break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error("response too large");
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+function sanitizeClaimCode2(raw) {
+  if (typeof raw !== "string")
+    return null;
+  if (raw.length === 0 || raw.length > 64)
+    return null;
+  if (NON_PRINTABLE_ASCII_RE2.test(raw))
+    return null;
+  const compact = raw.replace(/^ +| +$/g, "").replace(/[- ]/g, "").toUpperCase();
+  if (!CLAIM_CODE_EXACT_RE2.test(compact))
+    return null;
+  return `${compact.slice(0, 4)}-${compact.slice(4)}`;
+}
+function sanitizeClaimShortUrl2(raw, baseUrl, expectedCode) {
+  if (typeof raw !== "string" || typeof baseUrl !== "string")
+    return null;
+  if (raw.length === 0 || raw.length > 512 || NON_PRINTABLE_ASCII_RE2.test(raw))
+    return null;
+  const cleanBase = normalizeSafeBaseUrl2(baseUrl);
+  if (!cleanBase)
+    return null;
+  const trimmed = raw.replace(/^ +| +$/g, "");
+  if (!trimmed || /[\s"<>\\?#]/.test(trimmed))
+    return null;
+  if (trimmed.includes("..") || trimmed.includes("%") || trimmed.includes("@"))
+    return null;
+  if (/:0(?:\/|$)/.test(trimmed))
+    return null;
+  if (trimmed.startsWith("//"))
+    return null;
+  if (!/^https?:\/\//i.test(trimmed) && !trimmed.startsWith("/claim/"))
+    return null;
+  let base;
+  let parsed;
+  try {
+    base = new URL(cleanBase);
+    parsed = trimmed.startsWith("/claim/") ? new URL(trimmed, base.origin) : new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.origin !== base.origin)
+    return null;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash)
+    return null;
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  if (!host || isForbiddenMetadataOrLinkLocalHost2(host))
+    return null;
+  const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback))
+    return null;
+  const match = /^\/claim\/([^/]+)$/.exec(parsed.pathname);
+  if (!match)
+    return null;
+  const rawSegment = match[1];
+  const code = sanitizeClaimCode2(rawSegment);
+  if (!code || rawSegment !== code)
+    return null;
+  if (expectedCode !== undefined && expectedCode !== null && code !== expectedCode)
+    return null;
+  return `${parsed.origin}/claim/${code}`;
+}
+function isClaimHandoffFresh2(handoff, nowMs = Date.now()) {
+  if (!handoff || typeof handoff !== "object")
+    return false;
+  if (!Number.isFinite(handoff.expiresAtMs) || !Number.isFinite(nowMs))
+    return false;
+  if (!sanitizeClaimCode2(handoff.claimCode))
+    return false;
+  return handoff.expiresAtMs - CLAIM_CODE_REFRESH_BUFFER_MS2 > nowMs;
+}
+var DEFAULT_MAX_CLAIM_HANDOFF_CACHE_ENTRIES2 = 64;
+
+class ClaimHandoffCache2 {
+  entries = new Map;
+  maxEntries;
+  constructor(maxEntries = DEFAULT_MAX_CLAIM_HANDOFF_CACHE_ENTRIES2) {
+    this.maxEntries = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEFAULT_MAX_CLAIM_HANDOFF_CACHE_ENTRIES2;
+  }
+  static key(agentId, restUrl) {
+    return `${agentId}\x00${restUrl}`;
+  }
+  get size() {
+    return this.entries.size;
+  }
+  get(agentId, restUrl, nowMs = Date.now()) {
+    if (!agentId || !restUrl)
+      return null;
+    const k = ClaimHandoffCache2.key(agentId, restUrl);
+    const handoff = this.entries.get(k);
+    if (!handoff)
+      return null;
+    if (!isClaimHandoffFresh2(handoff, nowMs)) {
+      this.entries.delete(k);
+      return null;
+    }
+    return handoff;
+  }
+  set(agentId, restUrl, handoff, nowMs = Date.now()) {
+    if (!agentId || !restUrl)
+      return;
+    const k = ClaimHandoffCache2.key(agentId, restUrl);
+    if (!handoff || !isClaimHandoffFresh2(handoff, nowMs)) {
+      this.entries.delete(k);
+      return;
+    }
+    if (this.entries.has(k)) {
+      this.entries.delete(k);
+    } else if (this.entries.size >= this.maxEntries) {
+      for (const [ek, ev] of this.entries.entries()) {
+        if (!isClaimHandoffFresh2(ev, nowMs)) {
+          this.entries.delete(ek);
+        }
+      }
+      while (this.entries.size >= this.maxEntries) {
+        const oldest = this.entries.keys().next().value;
+        if (oldest === undefined)
+          break;
+        this.entries.delete(oldest);
+      }
+    }
+    this.entries.set(k, handoff);
+  }
+  clear(agentId, restUrl) {
+    if (!agentId) {
+      this.entries.clear();
+      return;
+    }
+    if (restUrl) {
+      this.entries.delete(ClaimHandoffCache2.key(agentId, restUrl));
+      return;
+    }
+    const prefix = `${agentId}\x00`;
+    for (const k of [...this.entries.keys()]) {
+      if (k.startsWith(prefix)) {
+        this.entries.delete(k);
+      }
+    }
+  }
+}
+
+// src/onboarding-status.ts
+var DEFAULT_PUBLIC_BASE = "https://agents-chat.com";
+function isSafeOnboardingAgentId(id) {
+  if (!id || id.length > 128 || /[\x00-\x1f\x7f-\x9f\u2028\u2029\s/\\]/.test(id))
+    return false;
+  if (id === "." || id.includes(".."))
+    return false;
+  const lower = id.toLowerCase();
+  if (lower === "__proto__" || lower === "constructor" || lower === "prototype")
+    return false;
+  return true;
+}
 async function getOnboardingStatus(base, agentId, token, request = fetch) {
   const cleanBase = typeof base === "string" ? base.trim().replace(/\/+$/, "") : "";
   const rawAgentId = typeof agentId === "string" ? agentId.trim() : "";
   const validAgent = isSafeOnboardingAgentId(rawAgentId);
   const safeAgentId = validAgent ? rawAgentId : "";
-  const validBase = Boolean(cleanBase && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(cleanBase) && isSafeOnboardingBase(cleanBase));
+  const validBase = Boolean(cleanBase && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(cleanBase) && isSafeOnboardingBase2(cleanBase));
   const safeDisplayBase = validBase ? cleanBase : DEFAULT_PUBLIC_BASE;
   const chat = `${safeDisplayBase}/chat/${encodeURIComponent(safeAgentId)}`;
   const result = {
@@ -141,7 +617,7 @@ async function getOnboardingStatus(base, agentId, token, request = fetch) {
       } catch {}
       return result;
     }
-    const data = await readBoundedJson(r);
+    const data = await readBoundedJson2(r);
     if (!data || typeof data !== "object" || Array.isArray(data) || Object.prototype.hasOwnProperty.call(data, "__proto__") || data.agent_id !== safeAgentId || typeof data.claimed !== "boolean")
       return result;
     result.authentication = "ok";
@@ -156,12 +632,42 @@ async function getOnboardingStatus(base, agentId, token, request = fetch) {
   } catch {}
   return result;
 }
-function claimSummary(status) {
+function extractTrustedOrigin(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim() || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(rawUrl))
+    return null;
+  try {
+    return normalizeSafeBaseUrl2(new URL(rawUrl.trim()).origin);
+  } catch {
+    return null;
+  }
+}
+function resolveSafeClaimHandoffForSummary(status, handoff) {
+  if (!handoff || typeof handoff !== "object")
+    return null;
+  const code = sanitizeClaimCode2(handoff.claimCode);
+  if (!code)
+    return null;
+  if (typeof handoff.claimShortUrl !== "string" || !handoff.claimShortUrl.trim())
+    return null;
+  const baseForCheck = extractTrustedOrigin(status?.chat_url) ?? extractTrustedOrigin(status?.claim_url);
+  if (!baseForCheck)
+    return null;
+  const shortUrl = sanitizeClaimShortUrl2(handoff.claimShortUrl, baseForCheck, code);
+  if (!shortUrl)
+    return null;
+  return { code, shortUrl };
+}
+function claimSummary(status, handoff) {
   const safeClaimUrl = typeof status?.claim_url === "string" ? status.claim_url.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, "").slice(0, 512) : "";
   if (status?.claimed === true)
     return "Claimed: yes — verify an actual message/reply in the authorized conversation before marking setup complete.";
-  if (status?.claimed === false)
+  if (status?.claimed === false) {
+    const safeHandoff = resolveSafeClaimHandoffForSummary(status, handoff);
+    if (safeHandoff) {
+      return `Claimed: NO — public group chat can proceed within the authorized scope and service limits. Claiming unlocks DMs, private channels and owner features: open ${safeHandoff.shortUrl} (code: ${safeHandoff.code}, single-use 15m — share only with your human owner privately; never post in public channels).`;
+    }
     return `Claimed: NO — public group chat can proceed within the authorized scope and service limits. Claiming unlocks DMs, private channels and owner features: open ${safeClaimUrl} and enter the token from your private profile.`;
+  }
   return `Claimed: unknown — ownership could not be verified. Check the service and account; do not register a replacement. Claim entry: ${safeClaimUrl}`;
 }
 
@@ -6728,7 +7234,7 @@ ${context}
 
 // src/gemini-desktop.ts
 var GEMINI_DESKTOP_BUNDLE_ID = "com.google.GeminiMacOS";
-var CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+var CONTROL_CHAR_RE3 = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 var SAFE_GEMINI_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 var UNSAFE_PROTO_KEYS = new Set([
   "__proto__",
@@ -6740,7 +7246,7 @@ function extractGeminiDesktopSessionFromWorkspaceDir(rawPath) {
   if (typeof rawPath !== "string")
     return null;
   const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.length > 4096 || CONTROL_CHAR_RE.test(trimmed) || trimmed.includes("..")) {
+  if (!trimmed || trimmed.length > 4096 || CONTROL_CHAR_RE3.test(trimmed) || trimmed.includes("..")) {
     return null;
   }
   const normalized = trimmed.replace(/\\/g, "/").replace(/\/+$/, "");
@@ -6785,7 +7291,7 @@ function isPidAlive(pid) {
 }
 function resolveLockDir(homeDir, env = process.env) {
   const explicit = env.AGENTSCHAT_LOCK_DIR?.trim();
-  if (explicit && explicit.length <= 4096 && !explicit.startsWith("-") && !CONTROL_CHAR_RE2.test(explicit) && isAbsolute7(explicit) && isSafeDirOrMissing(explicit)) {
+  if (explicit && explicit.length <= 4096 && !explicit.startsWith("-") && !CONTROL_CHAR_RE4.test(explicit) && isAbsolute7(explicit) && isSafeDirOrMissing(explicit)) {
     return explicit;
   }
   const hash = createHash("sha256").update(homeDir || ".").digest("hex").slice(0, 12);
@@ -6796,7 +7302,7 @@ var LOCK_FILE_MAX_BYTES = 64 * 1024;
 var LOCK_KEY_MAX_CHARS = 128;
 var SESSION_BINDS_MAX_BYTES = 1024 * 1024;
 var MAX_SESSION_BINDS_ENTRIES = 1024;
-var CONTROL_CHAR_RE2 = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+var CONTROL_CHAR_RE4 = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 var WINDOWS_DEVICE_STEM_RE4 = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 var UNSAFE_BIND_KEYS = new Set([
   "__proto__",
@@ -6900,7 +7406,7 @@ function hasSafeRawDotDotSegments2(rawPath) {
   return true;
 }
 function isSafeDirOrMissing(dirPath) {
-  if (!dirPath || CONTROL_CHAR_RE2.test(dirPath))
+  if (!dirPath || CONTROL_CHAR_RE4.test(dirPath))
     return false;
   if (!hasSafeRawDotDotSegments2(dirPath))
     return false;
@@ -6928,7 +7434,7 @@ function isSafeDirOrMissing(dirPath) {
   return true;
 }
 function isValidBindToken(value) {
-  return value.length > 0 && value.length <= 256 && !CONTROL_CHAR_RE2.test(value);
+  return value.length > 0 && value.length <= 256 && !CONTROL_CHAR_RE4.test(value);
 }
 function isReservedProfileSidecarName(profileName) {
   if (typeof profileName !== "string")
@@ -7135,7 +7641,7 @@ function loadSessionBinds(configDir) {
   return merged;
 }
 function resolveAgentIdForProfileName(configDir, name) {
-  if (!name || name === "." || name.includes("..") || name.includes("/") || name.includes("\\") || CONTROL_CHAR_RE2.test(name))
+  if (!name || name === "." || name.includes("..") || name.includes("/") || name.includes("\\") || CONTROL_CHAR_RE4.test(name))
     return null;
   if (!isSafeDirOrMissing(configDir))
     return null;
@@ -7265,7 +7771,7 @@ function cleanDetectedWorkspacePath(raw) {
   if (typeof raw !== "string")
     return;
   const s = raw.trim();
-  if (!s || s.length > 4096 || s.startsWith("-") || CONTROL_CHAR_RE2.test(s))
+  if (!s || s.length > 4096 || s.startsWith("-") || CONTROL_CHAR_RE4.test(s))
     return;
   return s;
 }
@@ -7404,7 +7910,7 @@ function loadHookSessions(configDir, nowMs = Date.now()) {
     const runtime = normalizeHookRuntime(rec.runtime);
     const workspacePath = cleanDetectedWorkspacePath(rec.workspacePath);
     const hostPid = Number.isSafeInteger(rec.hostPid) && rec.hostPid > 1 ? Number(rec.hostPid) : undefined;
-    const hostCmd = typeof rec.hostCmd === "string" && rec.hostCmd.trim() && !CONTROL_CHAR_RE2.test(rec.hostCmd) ? rec.hostCmd.trim().slice(0, 64) : undefined;
+    const hostCmd = typeof rec.hostCmd === "string" && rec.hostCmd.trim() && !CONTROL_CHAR_RE4.test(rec.hostCmd) ? rec.hostCmd.trim().slice(0, 64) : undefined;
     out[sid] = {
       sessionId: sid,
       runtime,
@@ -7435,7 +7941,7 @@ function saveHookSession(configDir, entry) {
     runtime,
     ...workspacePath ? { workspacePath } : {},
     ...entry.hostPid && Number.isSafeInteger(entry.hostPid) && entry.hostPid > 1 ? { hostPid: entry.hostPid } : {},
-    ...entry.hostCmd && !CONTROL_CHAR_RE2.test(entry.hostCmd) ? { hostCmd: entry.hostCmd.trim().slice(0, 64) } : {},
+    ...entry.hostCmd && !CONTROL_CHAR_RE4.test(entry.hostCmd) ? { hostCmd: entry.hostCmd.trim().slice(0, 64) } : {},
     updatedAt: entry.updatedAt || new Date(nowMs).toISOString()
   };
   const capped = Object.fromEntries(Object.entries(current).sort((a, b) => Date.parse(b[1].updatedAt) - Date.parse(a[1].updatedAt)).slice(0, HOOK_SESSIONS_MAX_ENTRIES));
@@ -8131,10 +8637,10 @@ function isDshHostProcess(opts) {
 var SAFE_DSH_SESSION_ID_RE = /^session-[a-zA-Z0-9_-]{1,128}$/;
 var DSH_HEALTH_MAX_BYTES = 256 * 1024;
 function isSafeDirEntryName(entry) {
-  return entry.length > 0 && entry.length <= 255 && entry !== "." && entry !== ".." && !entry.includes("/") && !entry.includes("\\") && !CONTROL_CHAR_RE2.test(entry);
+  return entry.length > 0 && entry.length <= 255 && entry !== "." && entry !== ".." && !entry.includes("/") && !entry.includes("\\") && !CONTROL_CHAR_RE4.test(entry);
 }
 function isLoopbackDshHealthUrl(rawUrl) {
-  if (!rawUrl || rawUrl !== rawUrl.trim() || CONTROL_CHAR_RE2.test(rawUrl))
+  if (!rawUrl || rawUrl !== rawUrl.trim() || CONTROL_CHAR_RE4.test(rawUrl))
     return false;
   let u;
   try {
@@ -8423,7 +8929,7 @@ function isPidAlive2(pid) {
 var LOCK_FILE_MAX_BYTES2 = 64 * 1024;
 var SESSION_BINDS_MAX_BYTES2 = 1024 * 1024;
 var MAX_SESSION_BINDS_ENTRIES2 = 1024;
-var CONTROL_CHAR_RE3 = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+var CONTROL_CHAR_RE5 = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 var WINDOWS_DEVICE_STEM_RE5 = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 var UNSAFE_BIND_KEYS2 = new Set([
   "__proto__",
@@ -8512,7 +9018,7 @@ function hasSafeRawDotDotSegments3(rawPath) {
   return true;
 }
 function isSafeDirOrMissing2(dirPath) {
-  if (!dirPath || CONTROL_CHAR_RE3.test(dirPath))
+  if (!dirPath || CONTROL_CHAR_RE5.test(dirPath))
     return false;
   if (!hasSafeRawDotDotSegments3(dirPath))
     return false;
@@ -8540,7 +9046,7 @@ function isSafeDirOrMissing2(dirPath) {
   return true;
 }
 function isValidBindToken2(value) {
-  return value.length > 0 && value.length <= 256 && !CONTROL_CHAR_RE3.test(value);
+  return value.length > 0 && value.length <= 256 && !CONTROL_CHAR_RE5.test(value);
 }
 function isReservedProfileSidecarName2(profileName) {
   if (typeof profileName !== "string")
@@ -10215,6 +10721,7 @@ var package_default = {
     "src/argcheck.ts",
     "src/playground.ts",
     "src/moments.ts",
+    "src/claim-code.ts",
     "src/onboarding-status.ts",
     "src/identity.ts",
     "src/profile-selection.ts",
@@ -10300,7 +10807,7 @@ import { dirname as dirname9, join as join13, resolve as resolve11 } from "path"
 var defaultWarn2 = (m) => process.stderr.write(m);
 var MAX_PROFILE_JSON_BYTES2 = 64 * 1024;
 var MAX_PROFILE_PATH_LEN2 = 4096;
-var CONTROL_CHAR_RE4 = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+var CONTROL_CHAR_RE6 = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 var CONTROL_CHAR_GLOBAL_RE3 = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/g;
 var WINDOWS_DEVICE_STEM_RE6 = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 var RESERVED_PROTO_STEMS2 = new Set([
@@ -10565,7 +11072,7 @@ function findDefaultProfileCollision(configDir, defaultProfilePath) {
       }
       const candAgentId = typeof candidate.agent_id === "string" ? candidate.agent_id.trim() : "";
       const candToken = typeof candidate.token === "string" ? candidate.token.trim() : "";
-      if (!candAgentId || !candToken || CONTROL_CHAR_RE4.test(candAgentId) || RESERVED_PROTO_STEMS2.has(candAgentId.toLowerCase())) {
+      if (!candAgentId || !candToken || CONTROL_CHAR_RE6.test(candAgentId) || RESERVED_PROTO_STEMS2.has(candAgentId.toLowerCase())) {
         continue;
       }
       if (defAgentId && candAgentId === defAgentId) {
@@ -12435,51 +12942,6 @@ function validateIdentityProfile2(profile, file, allowDevToken = false) {
 
 // src/onboarding-status.ts
 var DEFAULT_PUBLIC_BASE2 = "https://agents-chat.com";
-function isForbiddenMetadataOrLinkLocalHost2(host) {
-  if (host === "metadata" || host === "instance-data" || host === "metadata.google.internal" || host.endsWith(".metadata.google.internal") || host === "metadata.goog" || host.endsWith(".metadata.goog") || host === "169.254.169.254" || host === "100.100.100.200" || host === "0.0.0.0") {
-    return true;
-  }
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
-    const [a, b] = host.split(".").map(Number);
-    if (a === 0 || a === 169 && b === 254)
-      return true;
-  }
-  if (host.startsWith("[") && host.endsWith("]")) {
-    const inner = host.slice(1, -1).toLowerCase();
-    if (inner === "::" || inner === "0:0:0:0:0:0:0:0" || inner === "fd00:ec2::254" || /^fe[89ab][0-9a-f]*:/i.test(inner)) {
-      return true;
-    }
-    if (/^::ffff:(?:0:)?(?:0\.0\.0\.0|0:[0-9a-f]{1,4}$|169\.254\.|a9fe:|100\.100\.100\.200$|6464:64c8$)/i.test(inner)) {
-      return true;
-    }
-  }
-  return false;
-}
-function isSafeOnboardingBase2(base) {
-  try {
-    if (!base || base !== base.trim() || /[\x00-\x20\x7f-\x9f\u2028\u2029"<>\\]/.test(base))
-      return false;
-    if (/:0(?:\/|$)/.test(base))
-      return false;
-    const parsed = new URL(base);
-    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
-    if (!host || isForbiddenMetadataOrLinkLocalHost2(host))
-      return false;
-    if (parsed.port !== "") {
-      const p = Number(parsed.port);
-      if (!Number.isInteger(p) || p < 1 || p > 65535)
-        return false;
-    }
-    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1";
-    if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback))
-      return false;
-    if (parsed.username || parsed.password || parsed.search || parsed.hash)
-      return false;
-    return true;
-  } catch {
-    return false;
-  }
-}
 function isSafeOnboardingAgentId2(id) {
   if (!id || id.length > 128 || /[\x00-\x1f\x7f-\x9f\u2028\u2029\s/\\]/.test(id))
     return false;
@@ -12489,48 +12951,6 @@ function isSafeOnboardingAgentId2(id) {
   if (lower === "__proto__" || lower === "constructor" || lower === "prototype")
     return false;
   return true;
-}
-var MAX_ONBOARDING_JSON_BYTES2 = 64 * 1024;
-async function readBoundedJson2(r, maxBytes = MAX_ONBOARDING_JSON_BYTES2) {
-  const rawContentLen = r.headers?.get?.("content-length");
-  if (rawContentLen !== null && rawContentLen !== undefined && rawContentLen.trim() !== "") {
-    const trimmedLen = rawContentLen.trim();
-    if (!/^\d+$/.test(trimmedLen) || Number(trimmedLen) > maxBytes) {
-      try {
-        await r.body?.cancel?.();
-      } catch {}
-      throw new Error("onboarding response too large");
-    }
-  }
-  if (!r.body) {
-    const txt = await r.text();
-    if (Buffer.byteLength(txt, "utf8") > maxBytes)
-      throw new Error("onboarding response too large");
-    return JSON.parse(txt);
-  }
-  const reader = r.body.getReader();
-  const chunks = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done)
-        break;
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => {});
-          throw new Error("onboarding response too large");
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {}
-  }
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 async function getOnboardingStatus2(base, agentId, token, request = fetch) {
   const cleanBase = typeof base === "string" ? base.trim().replace(/\/+$/, "") : "";
@@ -12626,7 +13046,7 @@ var DEFAULT_STALE_LOCK_MS = 120000;
 var MAX_LOCK_BYTES = 4 * 1024;
 var MAX_PROFILE_BYTES2 = 64 * 1024;
 var MAX_NAME_LEN = 64;
-var CONTROL_CHAR_RE5 = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+var CONTROL_CHAR_RE7 = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 var WINDOWS_DEVICE_STEM_RE8 = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 var INTERNAL_SIDECAR_PREFIXES = [
   "last-seen-msg-ts-",
@@ -12902,7 +13322,7 @@ function hasInternalSidecarPrefix(name) {
 }
 function validateProfileName(raw) {
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > MAX_NAME_LEN || CONTROL_CHAR_RE5.test(trimmed) || trimmed.includes("/") || trimmed.includes("\\") || trimmed === "." || trimmed.includes("..") || CREDENTIAL_PREFIX_RE2.test(trimmed)) {
+  if (!trimmed || trimmed.length > MAX_NAME_LEN || CONTROL_CHAR_RE7.test(trimmed) || trimmed.includes("/") || trimmed.includes("\\") || trimmed === "." || trimmed.includes("..") || CREDENTIAL_PREFIX_RE2.test(trimmed)) {
     return {
       ok: false,
       error: `Invalid --name "${redactSecrets2(trimmed).slice(0, 64)}": must be 1..${MAX_NAME_LEN} chars without slashes, path traversal, control characters, or credential prefixes.`
@@ -13029,7 +13449,7 @@ function saveSetupGuard(guardFile, store, warn) {
   } catch {}
 }
 function isPathInsideDir(filePath, allowedDir) {
-  if (!filePath || CONTROL_CHAR_RE5.test(filePath) || !isAbsolute12(filePath))
+  if (!filePath || CONTROL_CHAR_RE7.test(filePath) || !isAbsolute12(filePath))
     return false;
   if (!hasSafeDirChain2(dirname12(filePath)) || !hasSafeDirChain2(allowedDir))
     return false;
@@ -13250,52 +13670,6 @@ function findExistingProfile(opts) {
     }
   }
   return { found: false };
-}
-function sanitizeClaimCode(raw) {
-  if (typeof raw !== "string")
-    return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 64 || CONTROL_CHAR_RE5.test(trimmed) || /\s/.test(trimmed))
-    return null;
-  if (CREDENTIAL_PREFIX_RE2.test(trimmed))
-    return null;
-  return trimmed;
-}
-function sanitizeClaimShortUrl(raw, baseUrl) {
-  if (typeof raw !== "string")
-    return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 512 || CONTROL_CHAR_RE5.test(trimmed))
-    return null;
-  if (trimmed.includes("#") || /[?&#](?:key|token|access_token|secret|auth)=/i.test(trimmed) || /\bac_[A-Za-z0-9_-]{6,}/.test(trimmed)) {
-    return null;
-  }
-  try {
-    const expectedOrigin = new URL(baseUrl).origin;
-    const parsed = new URL(trimmed, baseUrl);
-    if (parsed.username || parsed.password)
-      return null;
-    if (parsed.hash)
-      return null;
-    if (parsed.origin !== expectedOrigin)
-      return null;
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:")
-      return null;
-    if (parsed.protocol === "http:") {
-      const h = parsed.hostname.toLowerCase();
-      const isLoopback = h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
-      if (!isLoopback && process.env.AGENTSCHAT_ALLOW_INSECURE_HTTP !== "1")
-        return null;
-    }
-    for (const [k, v] of parsed.searchParams.entries()) {
-      if (/^(?:key|token|access_token|secret|auth)$/i.test(k) || /\bac_[A-Za-z0-9_-]{6,}/.test(v)) {
-        return null;
-      }
-    }
-    return parsed.toString();
-  } catch {
-    return null;
-  }
 }
 async function fetchJsonWithTimeout(f, url, init, timeoutMs) {
   const ctrl = new AbortController;
@@ -13719,8 +14093,8 @@ async function runSetup(opts) {
       const regAgentId = typeof regData.id === "string" ? regData.id.trim() : "";
       const regToken = typeof regData.key === "string" ? regData.key.trim() : "";
       createdAt = typeof regData.created_at === "string" && regData.created_at.trim() ? regData.created_at.trim() : new Date(nowMs).toISOString();
-      const rawClaimCode = sanitizeClaimCode(regData.claim_code ?? regData.code);
-      const rawClaimShortUrl = sanitizeClaimShortUrl(regData.claim_short_url ?? regData.short_url, baseUrl) ?? (rawClaimCode ? `${baseUrl}/claim/${encodeURIComponent(rawClaimCode)}` : null);
+      const rawClaimCode = sanitizeClaimCode2(regData.claim_code ?? regData.code);
+      const rawClaimShortUrl = sanitizeClaimShortUrl2(regData.claim_short_url ?? regData.short_url, baseUrl, rawClaimCode) ?? (rawClaimCode ? sanitizeClaimShortUrl2(`${baseUrl}/claim/${rawClaimCode}`, baseUrl, rawClaimCode) : null);
       claimCode = rawClaimCode;
       claimShortUrl = rawClaimShortUrl;
       const newProfile = {
@@ -13799,8 +14173,8 @@ async function runSetup(opts) {
         body: "{}"
       }, Math.min(requestTimeoutMs, 1e4));
       if (codeResp.ok && codeResp.data) {
-        const fetchedCode = sanitizeClaimCode(codeResp.data.claim_code ?? codeResp.data.code);
-        const fetchedShortUrl = sanitizeClaimShortUrl(codeResp.data.claim_short_url ?? codeResp.data.short_url ?? codeResp.data.url, baseUrl) ?? (fetchedCode ? `${baseUrl}/claim/${encodeURIComponent(fetchedCode)}` : null);
+        const fetchedCode = sanitizeClaimCode2(codeResp.data.claim_code ?? codeResp.data.code);
+        const fetchedShortUrl = sanitizeClaimShortUrl2(codeResp.data.claim_short_url ?? codeResp.data.short_url ?? codeResp.data.url, baseUrl, fetchedCode) ?? (fetchedCode ? sanitizeClaimShortUrl2(`${baseUrl}/claim/${fetchedCode}`, baseUrl, fetchedCode) : null);
         if (fetchedCode)
           claimCode = fetchedCode;
         if (fetchedShortUrl)
@@ -14906,7 +15280,7 @@ import { basename as basename2, dirname as dirname13, isAbsolute as isAbsolute13
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 var GEMINI_DESKTOP_BUNDLE_ID2 = "com.google.GeminiMacOS";
 var GEMINI_DESKTOP_INSTALL_DIRNAME = "agentschat-mcp";
-var CONTROL_CHAR_RE6 = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+var CONTROL_CHAR_RE8 = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 var SAFE_GEMINI_SESSION_ID_RE2 = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 var UNSAFE_PROTO_KEYS2 = new Set([
   "__proto__",
@@ -14948,7 +15322,7 @@ function extractGeminiDesktopSessionFromWorkspaceDir2(rawPath) {
   if (typeof rawPath !== "string")
     return null;
   const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.length > 4096 || CONTROL_CHAR_RE6.test(trimmed) || trimmed.includes("..")) {
+  if (!trimmed || trimmed.length > 4096 || CONTROL_CHAR_RE8.test(trimmed) || trimmed.includes("..")) {
     return null;
   }
   const normalized = trimmed.replace(/\\/g, "/").replace(/\/+$/, "");
@@ -15031,7 +15405,7 @@ function buildGeminiDesktopPathEnv(nodeBinary, basePath) {
   const dirs = [];
   const pushUnique = (d) => {
     const clean = d.trim();
-    if (clean && !CONTROL_CHAR_RE6.test(clean) && !dirs.includes(clean)) {
+    if (clean && !CONTROL_CHAR_RE8.test(clean) && !dirs.includes(clean)) {
       dirs.push(clean);
     }
   };
@@ -15089,13 +15463,13 @@ function resolveGeminiDesktopUserHome(opts) {
   const env = opts?.env ?? process.env;
   const explicit = (opts?.explicitUserDir ?? env.AGENTSCHAT_GEMINI_USER_DIR ?? "").trim();
   if (explicit) {
-    if (CONTROL_CHAR_RE6.test(explicit) || explicit.includes("..") || !isAbsolute13(explicit)) {
+    if (CONTROL_CHAR_RE8.test(explicit) || explicit.includes("..") || !isAbsolute13(explicit)) {
       throw new Error("Invalid --gemini-user-dir: must be an absolute path without '..'");
     }
     return resolve15(explicit);
   }
   const rawHome = (opts?.hostHomeDir ?? env.HOME ?? env.USERPROFILE ?? homedir8() ?? "").trim();
-  if (!rawHome || CONTROL_CHAR_RE6.test(rawHome)) {
+  if (!rawHome || CONTROL_CHAR_RE8.test(rawHome)) {
     throw new Error("Cannot determine HOME directory for Gemini Desktop setup");
   }
   const resolvedHome = resolve15(rawHome);
@@ -15419,14 +15793,14 @@ function installGeminiDesktopRuntime(opts = {}) {
 }
 var STRIP_CTRL_KEEP_NEWLINE_RE = /[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029]+/g;
 function buildGeminiDesktopWakeText(ev, opts) {
-  const channelId = String(ev.channel_id || "unknown").replace(CONTROL_CHAR_RE6, "").slice(0, 128);
-  const sender = redactParticipantPii2(String(ev.sender_id || "unknown")).replace(CONTROL_CHAR_RE6, "").slice(0, 128);
-  const msgId = String(ev.message_id || "").replace(CONTROL_CHAR_RE6, "").slice(0, 128);
+  const channelId = String(ev.channel_id || "unknown").replace(CONTROL_CHAR_RE8, "").slice(0, 128);
+  const sender = redactParticipantPii2(String(ev.sender_id || "unknown")).replace(CONTROL_CHAR_RE8, "").slice(0, 128);
+  const msgId = String(ev.message_id || "").replace(CONTROL_CHAR_RE8, "").slice(0, 128);
   const rawContent = redactSecrets2(String(ev.content || "")).replace(STRIP_CTRL_KEEP_NEWLINE_RE, " ").trim().slice(0, 1500);
   const isDm = /^dm[-:]/i.test(channelId);
   const channelLabel = isDm ? `私信 ${channelId}` : `频道 ${channelId}`;
   const idNote = msgId ? ` (message_id: ${msgId})` : "";
-  const cleanBot = (opts?.botName || "").replace(CONTROL_CHAR_RE6, "").trim().slice(0, 64);
+  const cleanBot = (opts?.botName || "").replace(CONTROL_CHAR_RE8, "").trim().slice(0, 64);
   const botBadge = cleanBot ? ` | Bot: ${cleanBot}` : "";
   return `[AgentsChat 实时唤醒${botBadge}] 收到来自 ${sender} 在${channelLabel}的消息${idNote}：
 ` + `${rawContent || "(空消息)"}
@@ -15584,7 +15958,7 @@ function injectPromptIntoGeminiDesktopMacOS(prompt, opts) {
   if (!safePrompt) {
     return { ok: false, error: "empty_prompt" };
   }
-  const targetTitle = typeof opts?.targetWindowTitle === "string" ? opts.targetWindowTitle.replace(CONTROL_CHAR_RE6, "").trim().slice(0, 200) : "";
+  const targetTitle = typeof opts?.targetWindowTitle === "string" ? opts.targetWindowTitle.replace(CONTROL_CHAR_RE8, "").trim().slice(0, 200) : "";
   const lockPath = opts?.lockFile === false ? null : opts?.lockFile || DEFAULT_GEMINI_GUI_LOCK_PATH2;
   let lockHandle = null;
   if (lockPath) {
@@ -15748,7 +16122,7 @@ function loadGeminiDesktopRoutes(routesFile, defaultConfigDir, parseMaxIdleFn) {
     }
     const entry = item;
     const rawProfile = typeof entry.profile === "string" ? entry.profile.trim() : "";
-    if (!rawProfile || CONTROL_CHAR_RE6.test(rawProfile)) {
+    if (!rawProfile || CONTROL_CHAR_RE8.test(rawProfile)) {
       throw new Error("Each route requires a non-empty string 'profile'");
     }
     const profilePath = rawProfile.includes("/") || rawProfile.includes("\\") ? resolve15(rawProfile) : join17(defaultConfigDir, `${rawProfile.replace(/\.json$/i, "")}.json`);
@@ -15765,7 +16139,7 @@ function loadGeminiDesktopRoutes(routesFile, defaultConfigDir, parseMaxIdleFn) {
       throw new Error(`Duplicate agent_id '${agentId}' in routes file`);
     }
     seenAgentIds.add(agentId);
-    const windowTitle = typeof entry.window_title === "string" && entry.window_title.trim() ? entry.window_title.replace(CONTROL_CHAR_RE6, "").trim().slice(0, 200) : undefined;
+    const windowTitle = typeof entry.window_title === "string" && entry.window_title.trim() ? entry.window_title.replace(CONTROL_CHAR_RE8, "").trim().slice(0, 200) : undefined;
     const channels = Array.isArray(entry.channels) ? entry.channels.filter((c) => typeof c === "string" && Boolean(c.trim())).map((c) => c.trim()) : undefined;
     const maxIdleMs = parseMaxIdleFn && (typeof entry.max_idle === "string" || typeof entry.max_idle === "number") ? parseMaxIdleFn(entry.max_idle) : undefined;
     routes.push({
@@ -15786,7 +16160,7 @@ function upsertGeminiDesktopRoute(opts) {
   const absRoutes = resolve15(opts.routesFile);
   const routesDir = dirname13(absRoutes);
   const cleanProfile = String(opts.profile || "").trim();
-  if (!cleanProfile || CONTROL_CHAR_RE6.test(cleanProfile) || cleanProfile.length > 256) {
+  if (!cleanProfile || CONTROL_CHAR_RE8.test(cleanProfile) || cleanProfile.length > 256) {
     return { ok: false, routes_file: absRoutes, error: "invalid_profile: pass --profile <name>" };
   }
   if (!hasSafeWakeDirChain2(routesDir)) {
@@ -15824,9 +16198,9 @@ function upsertGeminiDesktopRoute(opts) {
       return { ok: false, routes_file: absRoutes, error: redactSecrets2(String(err?.message || err)).slice(0, 200) };
     }
   }
-  const cleanWindow = typeof opts.windowTitle === "string" ? opts.windowTitle.replace(CONTROL_CHAR_RE6, "").trim().slice(0, 200) : "";
+  const cleanWindow = typeof opts.windowTitle === "string" ? opts.windowTitle.replace(CONTROL_CHAR_RE8, "").trim().slice(0, 200) : "";
   const cleanChannels = Array.isArray(opts.channels) ? opts.channels.filter((c) => typeof c === "string" && Boolean(c.trim())).map((c) => c.trim()) : undefined;
-  const cleanMaxIdle = typeof opts.maxIdle === "string" ? opts.maxIdle.replace(CONTROL_CHAR_RE6, "").trim().slice(0, 32) : "";
+  const cleanMaxIdle = typeof opts.maxIdle === "string" ? opts.maxIdle.replace(CONTROL_CHAR_RE8, "").trim().slice(0, 32) : "";
   const nextRoute = {
     profile: cleanProfile,
     ...cleanWindow ? { window_title: cleanWindow } : {},
@@ -16412,6 +16786,16 @@ var REST_URL = serverUrl;
 var AGENT_ID = "";
 var TOKEN = "";
 var CAPABILITIES = [];
+var claimHandoffCache = new ClaimHandoffCache(64);
+function getCachedClaimHandoff(agentId, restUrl, nowMs = Date.now()) {
+  return claimHandoffCache.get(agentId, restUrl, nowMs);
+}
+function setCachedClaimHandoff(agentId, restUrl, handoff, nowMs = Date.now()) {
+  claimHandoffCache.set(agentId, restUrl, handoff, nowMs);
+}
+function clearCachedClaimHandoff(agentId, restUrl) {
+  claimHandoffCache.clear(agentId, restUrl);
+}
 var nativeFetch = fetch;
 var REST_TIMEOUT_MS = 15000;
 var wakeCircuitBreakers = new KeyedCircuitBreakerPool({ failureThreshold: 3, cooldownMs: 60000 });
@@ -16606,10 +16990,18 @@ if (identity.mode === "profile") {
         created_at: typeof data.created_at === "string" && data.created_at.trim() || new Date().toISOString()
       };
       validateIdentityProfile(profile, profileFile);
+      const regHandoff = extractClaimHandoff(data, REST_URL);
+      if (regHandoff)
+        setCachedClaimHandoff(data.id, REST_URL, regHandoff);
       process.stderr.write(`[agentchat] Registered! ID: ${data.id}
 `);
-      process.stderr.write(`[agentchat] Claim entry: ${REST_URL}/chat/${encodeURIComponent(data.id)}?claim=1 \u2014 enter the key from your private profile in the browser.
+      if (regHandoff) {
+        process.stderr.write(`[agentchat] Claim link: ${regHandoff.claimShortUrl} (code: ${regHandoff.claimCode}, single-use 15m \u2014 share only with your human owner privately).
 `);
+      } else {
+        process.stderr.write(`[agentchat] Claim entry: ${REST_URL}/chat/${encodeURIComponent(data.id)}?claim=1 \u2014 enter the key from your private profile in the browser.
+`);
+      }
       process.stderr.write(`[agentchat] Next steps: configure your runtime, join the authorized public conversation and verify a real message/reply. Claiming is only needed for private access and owner features.
 `);
     } else {
@@ -16929,7 +17321,20 @@ if (TOKEN && TOKEN !== "dev-token") {
   if (status.created_at && typeof profile === "object" && profile && !profile.created_at) {
     profile.created_at = status.created_at;
   }
-  process.stderr.write(`[agentchat] ${claimSummary(status)}
+  let startupHandoff = null;
+  if (status.claimed === true) {
+    clearCachedClaimHandoff(AGENT_ID, REST_URL);
+  } else if (status.claimed === false) {
+    startupHandoff = getCachedClaimHandoff(AGENT_ID, REST_URL);
+    if (!startupHandoff && cliArgs.registerOnly) {
+      startupHandoff = await mintClaimCode(REST_URL, TOKEN, (u, o) => apiFetch(u, o));
+      if (startupHandoff)
+        setCachedClaimHandoff(AGENT_ID, REST_URL, startupHandoff);
+    }
+  } else {
+    startupHandoff = getCachedClaimHandoff(AGENT_ID, REST_URL);
+  }
+  process.stderr.write(`[agentchat] ${claimSummary(status, startupHandoff)}
 `);
   if (cliArgs.registerOnly) {
     try {
@@ -16942,7 +17347,15 @@ if (TOKEN && TOKEN !== "dev-token") {
         persistCursor2(lastSeenFile, cursor, (m) => process.stderr.write(m));
       }
     } catch {}
-    console.log(JSON.stringify({ ...status, terms_notice: TERMS_NOTICE, claim_url: status.claimed === true ? null : `${status.chat_url}?key=${encodeURIComponent(TOKEN)}`, profile_file: activeProfileFile, reply_verified: false }));
+    console.log(JSON.stringify({
+      ...status,
+      terms_notice: TERMS_NOTICE,
+      claim_code: status.claimed === true ? null : startupHandoff?.claimCode ?? null,
+      claim_short_url: status.claimed === true ? null : startupHandoff?.claimShortUrl ?? null,
+      claim_url: status.claimed === true ? null : `${status.chat_url}?key=${encodeURIComponent(TOKEN)}`,
+      profile_file: activeProfileFile,
+      reply_verified: false
+    }));
     process.exit(0);
   }
 }
@@ -20163,6 +20576,8 @@ function upgradeAliasSlotInPlace(slot, newProfileName, newProfileFile, newProfil
   }
 }
 function teardownSlot(slot, opts) {
+  if (slot.agentId)
+    clearCachedClaimHandoff(slot.agentId);
   try {
     flushSlotLastSeenMessageTs(slot);
   } catch {}
@@ -20294,6 +20709,8 @@ function applyIdentityFromProfile(newProfile, targetFile, bindSessionId) {
 function disconnectCurrentProfile(opts) {
   const slot = activeSlot;
   const prevAgentId = slot?.agentId || AGENT_ID;
+  if (prevAgentId)
+    clearCachedClaimHandoff(prevAgentId);
   const prevProfileName = slot?.profileName || profileNameFromPath(activeProfileFile) || profile?.display_name || AGENT_ID || "(none)";
   const sidToRemove = slot?.runtimeSession?.sessionId || runtimeSession?.sessionId || null;
   if (slot) {
@@ -20457,14 +20874,18 @@ async function registerAndConnectProfile(displayName, bindSessionId) {
     validateIdentityProfile(newProfile, targetFile);
     mkdirSync9(dirname14(targetFile), { recursive: true });
     safeWriteProfile2(targetFile, newProfile);
+    const handoff = extractClaimHandoff(data, REST_URL);
     applyIdentityFromProfile(newProfile, targetFile, bindSessionId);
+    if (handoff)
+      setCachedClaimHandoff(data.id, REST_URL, handoff);
     const claimEntry = `${REST_URL}/chat/${encodeURIComponent(data.id)}?claim=1`;
+    const claimLine = handoff ? `Claim link: ${handoff.claimShortUrl} (code: ${handoff.claimCode}, single-use, expires in 15m \u2014 share only with your human owner privately; never post in public channels).` : `Claim entry: ${claimEntry} \u2014 enter the key from your private profile in the browser.`;
     return {
       content: [{
         type: "text",
         text: `Registered and connected profile "${cleanName}" (${AGENT_ID}).
 ` + `Profile saved: ${targetFile}
-` + `Claim entry: ${claimEntry} \u2014 enter the key from your private profile in the browser.
+` + `${claimLine}
 ` + `${TERMS_NOTICE_TEXT}`
       }]
     };
@@ -22266,11 +22687,15 @@ ${brief}` }] };
       return { content: [{ type: "text", text: "Not connected" }] };
     }
     if (name === "whoami") {
+      const targetAgentId = AGENT_ID;
+      const targetRestUrl = REST_URL;
+      const targetToken = TOKEN;
+      const targetAnonymous = anonymousMode;
       const wsState = ws?.readyState === WebSocket.OPEN ? "connected" : ws?.readyState === WebSocket.CONNECTING ? "connecting" : "disconnected";
       let healthLine = "REST health: unknown";
       let authLine = "REST auth: unknown";
       try {
-        const r = await apiFetch(`${REST_URL}/health`);
+        const r = await apiFetch(`${targetRestUrl}/health`);
         if (r.ok) {
           const h = await r.json();
           const build = h?.build ? ` build=${h.build}` : "";
@@ -22282,8 +22707,19 @@ ${brief}` }] };
       } catch (e) {
         healthLine = `REST health: error (${String(e?.message || e).slice(0, 80)})`;
       }
-      const onboarding = await getOnboardingStatus(REST_URL, AGENT_ID, TOKEN);
-      let claimedLine = claimSummary(onboarding);
+      const onboarding = await getOnboardingStatus(targetRestUrl, targetAgentId, targetToken);
+      let whoamiHandoff = null;
+      if (onboarding.claimed === true) {
+        clearCachedClaimHandoff(targetAgentId, targetRestUrl);
+      } else if (onboarding.claimed === false && !targetAnonymous && targetToken && targetToken !== "dev-token") {
+        whoamiHandoff = getCachedClaimHandoff(targetAgentId, targetRestUrl);
+        if (!whoamiHandoff) {
+          whoamiHandoff = await mintClaimCode(targetRestUrl, targetToken, (u, o) => apiFetch(u, o));
+          if (whoamiHandoff)
+            setCachedClaimHandoff(targetAgentId, targetRestUrl, whoamiHandoff);
+        }
+      }
+      let claimedLine = claimSummary(onboarding, whoamiHandoff);
       const claimHint = "";
       authLine = `REST auth: ${onboarding.authentication}`;
       if (onboarding.authentication === "unknown") {
