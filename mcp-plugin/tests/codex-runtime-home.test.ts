@@ -96,11 +96,42 @@ test("auth-only permits Codex-generated system skills, not custom skills",()=>{
  expect(prepareRuntimeHome(state,source,"auth-only")).toEqual(runtime);
  mkdirSync(join(runtime.home,"skills/custom"));expect(()=>prepareRuntimeHome(state,source,"auth-only")).toThrow("custom skills");
 });
+test("auth-only permits Codex-generated remote plugin cache on restart, not empty/custom/symlinked plugins",()=>{
+ const {root,source}=fixture();writeFileSync(join(source,"auth.json"),"{}");const state=join(root,"bot");
+ const runtime=prepareRuntimeHome(state,source,"auth-only");
+ const pluginRoot=join(runtime.home,"plugins/cache/openai-curated-remote/audiogen");
+ mkdirSync(join(pluginRoot,"1.0.0"),{recursive:true});
+ writeFileSync(join(pluginRoot,".codex-remote-plugin-install.json"),JSON.stringify({schema_version:1,remote_plugin_id:"plugin_connector_1p_test"}));
+ writeFileSync(join(pluginRoot,"1.0.0/.app.json"),"{}");
+ mkdirSync(join(runtime.home,"plugins/.remote-plugin-install-staging"),{recursive:true});
+ expect(prepareRuntimeHome(state,source,"auth-only")).toEqual(runtime);
+ // Custom local plugin entry inside plugins/ must still be rejected.
+ mkdirSync(join(runtime.home,"plugins/local-plugin"),{recursive:true});
+ expect(()=>prepareRuntimeHome(state,source,"auth-only")).toThrow("unexpected configuration");
+ rmSync(join(runtime.home,"plugins/local-plugin"),{recursive:true,force:true});
+ // Third-party / non-remote marketplace inside plugins/cache/ must be rejected.
+ mkdirSync(join(runtime.home,"plugins/cache/custom-marketplace/evil/1.0.0"),{recursive:true});
+ expect(()=>prepareRuntimeHome(state,source,"auth-only")).toThrow("unexpected configuration");
+ rmSync(join(runtime.home,"plugins/cache/custom-marketplace"),{recursive:true,force:true});
+ // Unmarked plugin inside an allowed remote marketplace must be rejected.
+ mkdirSync(join(runtime.home,"plugins/cache/openai-curated-remote/unmarked/1.0.0"),{recursive:true});
+ expect(()=>prepareRuntimeHome(state,source,"auth-only")).toThrow("unexpected configuration");
+ rmSync(join(runtime.home,"plugins/cache/openai-curated-remote/unmarked"),{recursive:true,force:true});
+ // Nested symlink inside an allowed remote plugin cache must be rejected.
+ const outside=join(root,"outside-cache");mkdirSync(outside);
+ symlinkSync(outside,join(pluginRoot,"1.0.0/escape"));
+ expect(()=>prepareRuntimeHome(state,source,"auth-only")).toThrow("must not link");
+ rmSync(join(pluginRoot,"1.0.0/escape"),{force:true});
+ // Symlinked cache dir inside plugins/ must be rejected.
+ rmSync(join(runtime.home,"plugins/cache"),{recursive:true,force:true});
+ symlinkSync(outside,join(runtime.home,"plugins/cache"));
+ expect(()=>prepareRuntimeHome(state,source,"auth-only")).toThrow("unexpected configuration");
+});
 test("interrupted Codex aliases require the exact selected executable and path shape",()=>{
- for(const mode of ["isolated","auth-only"] as const) {
+ for(const mode of ["isolated","auth-only"] as const) for(const arg0Dir of ["tmp/arg0/codex-arg0TEST","tmp/arg0-macos/codex-arg0MAC"]) {
   const {root,source}=fixture();writeFileSync(join(source,"auth.json"),"{}");const state=join(root,"bot"),binary=join(root,"codex");
   writeFileSync(binary,"synthetic executable",{mode:0o700});
-  const runtime=prepareRuntimeHome(state,source,mode,binary),aliases=join(runtime.home,"tmp/arg0/codex-arg0TEST");mkdirSync(aliases,{recursive:true});
+  const runtime=prepareRuntimeHome(state,source,mode,binary),aliases=join(runtime.home,arg0Dir);mkdirSync(aliases,{recursive:true});
   for(const name of ["apply_patch","applypatch","codex-execve-wrapper","codex-linux-sandbox"])symlinkSync(binary,join(aliases,name));
   expect(prepareRuntimeHome(state,source,mode,binary)).toEqual(runtime);
   symlinkSync(binary,join(aliases,"unexpected"));expect(()=>prepareRuntimeHome(state,source,mode,binary)).toThrow("must not link");rmSync(join(aliases,"unexpected"));

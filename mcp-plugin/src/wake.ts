@@ -23,7 +23,7 @@
  * timeout, then drop with a stderr note.
  */
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve, win32 as pathWin32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1598,6 +1598,162 @@ export function resolveWindowsCliSpawn(
   return { cmd: trimmed, args };
 }
 
+const FOREIGN_HOST_SESSION_ENV_KEYS_UPPER = new Set([
+  "AGY_BROWSER_WS_URL",
+  "AGENTSCHAT_AGY_BRAIN_DIR",
+  "CURSOR_CONVERSATION_ID",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_SESSION_ID",
+  "CLAUDE_PROJECT_DIR",
+  "ZCODE_SESSION_ID",
+  "ZCODE_PROJECT_DIR",
+  "GEMINI_DESKTOP_SESSION_ID",
+  "GEMINI_WORKSPACE_DIR",
+  "CODEBUDDY_SESSION_ID",
+  "CODEBUDDY_PROJECT_DIR",
+  "WORKBUDDY_SESSION_ID",
+  "WORKBUDDY_PROJECT_DIR",
+  "QODER_SESSION_ID",
+  "QODER_PROJECT_DIR",
+  "TRAE_SESSION_ID",
+  "TRAE_PROJECT_DIR",
+  "DSH_HOME",
+  "AGENTSCHAT_DSH_HOME",
+  "AGENTSCHAT_DSH_HEALTH_URL",
+  "AGENTSCHAT_DSH_HEALTH_SECRET",
+  "AGENTSCHAT_DSH_PID",
+  "DSH_WAKE_URL",
+  "AGENTSCHAT_DSH_WAKE_URL",
+  "DSH_WAKE_SECRET",
+  "AGENTCHAT_WAKE_MODE",
+  "AGENTCHAT_WAKE_KIND",
+  "AGENTCHAT_ANTIGRAVITY_WAKE",
+  "AGENTSCHAT_CODEX_IDENTITY",
+  "AGENTSCHAT_EXPECT_AGENT_ID",
+  "AGENTCHAT_EXPECT_AGENT_ID",
+  "AGENTSCHAT_SESSION_ID",
+  "AGENTCHAT_SESSION_ID",
+  "AGENTSCHAT_PROFILE",
+  "AGENTCHAT_PROFILE",
+]);
+
+const STRIP_CF_BUNDLE_IDS = new Set(["com.google.antigravity", "com.google.geminimacos"]);
+
+function cleanSafeEnvPath(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 4096 || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+/**
+ * Strip inherited parent-IDE / harness session environment variables before
+ * spawning a wake subprocess so a child harness (e.g. Claude Code / ZCode /
+ * Codex launched from an Antigravity or DSH host) never inherits an unrelated
+ * host session ID, DSH override, or identity pin.
+ */
+export function scrubInheritedHostSessionEnv(
+  env: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+  const clean: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    if (PROTOTYPE_WAKE_KEYS.has(key.toLowerCase())) continue;
+    const upper = key.toUpperCase();
+    if (upper.startsWith("ANTIGRAVITY_") || FOREIGN_HOST_SESSION_ENV_KEYS_UPPER.has(upper)) continue;
+    if (upper === "__CFBUNDLEIDENTIFIER" && STRIP_CF_BUNDLE_IDS.has(value.trim().toLowerCase())) continue;
+    clean[key] = value;
+  }
+  return clean;
+}
+
+/**
+ * Resolve required ZCode 0.17+ bundled/personal provider config env vars when
+ * invoking macOS `ZCode.app/Contents/Resources/glm/zcode.cjs` directly.
+ * ZCode's `resolveNodeProviderRuntimePaths` requires BOTH variables whenever
+ * either is provided, and fails to locate `../config/provider/zcode-builtin.json`
+ * automatically when launched directly from `glm/zcode.cjs`.
+ * Returns `undefined` values to clear incomplete/whitespace-only half-overrides.
+ */
+export function resolveZcodeProviderEnv(
+  scriptPath: string | undefined,
+  env: Record<string, string | undefined> = process.env,
+  opts?: { existsImpl?: (path: string) => boolean; homeDir?: string },
+): Record<string, string | undefined> {
+  const existingBuiltin = cleanSafeEnvPath(env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE);
+  const existingPersonal = cleanSafeEnvPath(env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE);
+  const hasRawBuiltin = env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE !== undefined;
+  const hasRawPersonal = env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE !== undefined;
+  const home =
+    cleanSafeEnvPath(opts?.homeDir) ||
+    cleanSafeEnvPath(env.HOME) ||
+    cleanSafeEnvPath(env.USERPROFILE) ||
+    cleanSafeEnvPath(homedir());
+  const defaultPersonal = home ? join(home, ".zcode", "v2", "provider_config.json") : undefined;
+
+  // Complete explicit pair always wins regardless of scriptPath shape.
+  if (existingBuiltin && existingPersonal) {
+    return {
+      ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: existingBuiltin,
+      ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: existingPersonal,
+    };
+  }
+  // Built-in provided explicitly without personal: pair with default personal path.
+  if (existingBuiltin) {
+    return defaultPersonal
+      ? {
+          ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: existingBuiltin,
+          ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: defaultPersonal,
+        }
+      : {
+          ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: undefined,
+          ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: undefined,
+        };
+  }
+
+  const trimmedScript = cleanSafeEnvPath(scriptPath);
+  if (trimmedScript && /\.(?:cjs|mjs|js)$/i.test(trimmedScript)) {
+    const absScript = opts?.existsImpl
+      ? trimmedScript
+      : (() => {
+          const resolvedScript = resolve(trimmedScript);
+          try {
+            return realpathSync(resolvedScript);
+          } catch {
+            return resolvedScript;
+          }
+        })();
+    const resourcesDir = dirname(dirname(absScript));
+    const bundledBuiltin = join(resourcesDir, "config", "provider", "zcode-builtin.json");
+    const bundledValid = opts?.existsImpl
+      ? opts.existsImpl(bundledBuiltin)
+      : (() => {
+          if (!hasSafeWakeDirChain(dirname(bundledBuiltin))) return false;
+          try {
+            const st = lstatSync(bundledBuiltin);
+            return !st.isSymbolicLink() && st.isFile();
+          } catch {
+            return false;
+          }
+        })();
+    if (bundledValid && (existingPersonal || defaultPersonal)) {
+      return {
+        ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: bundledBuiltin,
+        ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: existingPersonal || defaultPersonal,
+      };
+    }
+  }
+
+  // Never leave an incomplete or whitespace-only half-override that causes ZCode to crash.
+  if (hasRawBuiltin || hasRawPersonal) {
+    return {
+      ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: undefined,
+      ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: undefined,
+    };
+  }
+  return {};
+}
+
 /**
  * Resolve the executable command + prefix args for `zcode` CLI.
  * Supports `zcode` on PATH or macOS `/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs`.
@@ -1674,15 +1830,25 @@ export async function fireCliResumeWake(msg: WakeMessage, cfg: CliResumeWakeConf
       permissionMode: cfg.permissionMode,
     }),
   ];
+  const baseEnv = scrubInheritedHostSessionEnv(process.env);
+  const resolved = resolveWindowsCliSpawn(cmd, rawArgs, { env: baseEnv });
+  const resolvedScriptArg =
+    driver === "zcode" && resolved.args[0] && /\.(?:cjs|mjs|js)$/i.test(resolved.args[0])
+      ? resolved.args[0]
+      : prefixArgs[0];
+  const zcodeProviderEnv = driver === "zcode" ? resolveZcodeProviderEnv(resolvedScriptArg, baseEnv) : {};
   const env: Record<string, string | undefined> = {
-    ...process.env,
+    ...baseEnv,
+    ...zcodeProviderEnv,
     AGENTSCHAT_TOOL_ONLY: "1",
     AGENTSCHAT_LOCK_OWNER_PID: String(cfg.lockOwnerPid ?? process.pid),
     AGENTSCHAT_SESSION_ID: sessionId,
     [spec.sessionEnvVar]: sessionId,
     ...(safeProfileName ? { AGENTSCHAT_PROFILE: safeProfileName } : {}),
   };
-  const resolved = resolveWindowsCliSpawn(cmd, rawArgs, { env });
+  for (const [k, v] of Object.entries(zcodeProviderEnv)) {
+    if (v === undefined) delete env[k];
+  }
   const timeoutMs = clampWakeTimerMs(cfg.timeoutMs, 180_000);
   const killGraceMs = clampWakeTimerMs(cfg.killGraceMs, 2000);
 
@@ -1740,7 +1906,7 @@ export async function fireCommandWake(msg: WakeMessage, cfg: CommandWakeConfig):
   }) + "\n";
 
   const env: Record<string, string | undefined> = {
-    ...process.env,
+    ...scrubInheritedHostSessionEnv(process.env),
     AGENTSCHAT_TOOL_ONLY: "1",
     AGENTSCHAT_LOCK_OWNER_PID: String(cfg.lockOwnerPid ?? process.pid),
     ...(safeProfileName ? { AGENTSCHAT_PROFILE: safeProfileName } : {}),

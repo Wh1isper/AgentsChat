@@ -1315,12 +1315,12 @@ class MuseAgentChatClient {
 }
 
 // src/session-route.ts
-import { lstatSync as lstatSync5, readFileSync as readFileSync5, readlinkSync as readlinkSync3, realpathSync as realpathSync3 } from "node:fs";
+import { lstatSync as lstatSync5, readFileSync as readFileSync5, readlinkSync as readlinkSync3, realpathSync as realpathSync4 } from "node:fs";
 import { homedir as homedir4 } from "node:os";
 import { dirname as dirname5, isAbsolute as isAbsolute5, join as join5, parse as parse3, resolve as resolve4, sep as sep2 } from "node:path";
 
 // src/session-bind.ts
-import { closeSync, lstatSync as lstatSync4, mkdirSync as mkdirSync3, openSync, readFileSync as readFileSync4, readSync, readdirSync, readlinkSync as readlinkSync2, realpathSync as realpathSync2, statSync } from "node:fs";
+import { closeSync, lstatSync as lstatSync4, mkdirSync as mkdirSync3, openSync, readFileSync as readFileSync4, readSync, readdirSync, readlinkSync as readlinkSync2, realpathSync as realpathSync3, statSync } from "node:fs";
 import { isAbsolute as isAbsolute4, join as join4, parse as parse2, resolve as resolve3 } from "node:path";
 
 // src/profile-store.ts
@@ -1380,7 +1380,7 @@ var PROTOTYPE_MENTION_IDS = new Set(["__proto__", "constructor", "prototype"]);
 var COLD_START_REPLAY_WINDOW_MS = 15 * 60000;
 
 // src/wake.ts
-import { chmodSync as chmodSync2, existsSync as existsSync2, lstatSync as lstatSync3, mkdirSync as mkdirSync2, readFileSync as readFileSync3, readlinkSync, renameSync as renameSync2, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
+import { chmodSync as chmodSync2, existsSync as existsSync2, lstatSync as lstatSync3, mkdirSync as mkdirSync2, readFileSync as readFileSync3, readlinkSync, realpathSync as realpathSync2, renameSync as renameSync2, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
 import { dirname as dirname3, isAbsolute as isAbsolute2, join as join2, parse, resolve, win32 as pathWin32 } from "node:path";
 var PROTOTYPE_WAKE_KEYS = new Set([
@@ -1456,6 +1456,45 @@ function resolveWindowsCliSpawn(cmd, args, opts) {
   }
   return { cmd: trimmed, args };
 }
+var FOREIGN_HOST_SESSION_ENV_KEYS_UPPER = new Set([
+  "AGY_BROWSER_WS_URL",
+  "AGENTSCHAT_AGY_BRAIN_DIR",
+  "CURSOR_CONVERSATION_ID",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_SESSION_ID",
+  "CLAUDE_PROJECT_DIR",
+  "ZCODE_SESSION_ID",
+  "ZCODE_PROJECT_DIR",
+  "GEMINI_DESKTOP_SESSION_ID",
+  "GEMINI_WORKSPACE_DIR",
+  "CODEBUDDY_SESSION_ID",
+  "CODEBUDDY_PROJECT_DIR",
+  "WORKBUDDY_SESSION_ID",
+  "WORKBUDDY_PROJECT_DIR",
+  "QODER_SESSION_ID",
+  "QODER_PROJECT_DIR",
+  "TRAE_SESSION_ID",
+  "TRAE_PROJECT_DIR",
+  "DSH_HOME",
+  "AGENTSCHAT_DSH_HOME",
+  "AGENTSCHAT_DSH_HEALTH_URL",
+  "AGENTSCHAT_DSH_HEALTH_SECRET",
+  "AGENTSCHAT_DSH_PID",
+  "DSH_WAKE_URL",
+  "AGENTSCHAT_DSH_WAKE_URL",
+  "DSH_WAKE_SECRET",
+  "AGENTCHAT_WAKE_MODE",
+  "AGENTCHAT_WAKE_KIND",
+  "AGENTCHAT_ANTIGRAVITY_WAKE",
+  "AGENTSCHAT_CODEX_IDENTITY",
+  "AGENTSCHAT_EXPECT_AGENT_ID",
+  "AGENTCHAT_EXPECT_AGENT_ID",
+  "AGENTSCHAT_SESSION_ID",
+  "AGENTCHAT_SESSION_ID",
+  "AGENTSCHAT_PROFILE",
+  "AGENTCHAT_PROFILE"
+]);
+var STRIP_CF_BUNDLE_IDS = new Set(["com.google.antigravity", "com.google.geminimacos"]);
 
 // src/rest-cli.ts
 var MAX_SSE_LINE_CHARS = 512 * 1024;
@@ -1532,7 +1571,7 @@ function isAllowedDarwinSystemLink(dirPath) {
     return false;
   try {
     const expected = `/private${dirPath}`;
-    return readlinkSync2(dirPath) === `private${dirPath}` && realpathSync2(dirPath) === expected && !lstatSync4("/private").isSymbolicLink() && lstatSync4("/private").isDirectory() && !lstatSync4(expected).isSymbolicLink() && statSync(expected).isDirectory();
+    return readlinkSync2(dirPath) === `private${dirPath}` && realpathSync3(dirPath) === expected && !lstatSync4("/private").isSymbolicLink() && lstatSync4("/private").isDirectory() && !lstatSync4(expected).isSymbolicLink() && statSync(expected).isDirectory();
   } catch {
     return false;
   }
@@ -1719,7 +1758,7 @@ function isAllowedDarwinSystemLink2(dirPath) {
   if (dirPath !== "/var" && dirPath !== "/tmp" && dirPath !== "/etc")
     return false;
   try {
-    return readlinkSync3(dirPath) === `private${dirPath}` && realpathSync3(dirPath) === `/private${dirPath}` && !lstatSync5("/private").isSymbolicLink() && lstatSync5("/private").isDirectory() && !lstatSync5(`/private${dirPath}`).isSymbolicLink() && lstatSync5(`/private${dirPath}`).isDirectory();
+    return readlinkSync3(dirPath) === `private${dirPath}` && realpathSync4(dirPath) === `/private${dirPath}` && !lstatSync5("/private").isSymbolicLink() && lstatSync5("/private").isDirectory() && !lstatSync5(`/private${dirPath}`).isSymbolicLink() && lstatSync5(`/private${dirPath}`).isDirectory();
   } catch {
     return false;
   }
@@ -1842,7 +1881,7 @@ function resolveSessionForAgent(agentId, opts = {}) {
 
 // dsh/src/patch.ts
 import { randomBytes as randomBytes2 } from "node:crypto";
-import { chmodSync as chmodSync3, copyFileSync as copyFileSync2, lstatSync as lstatSync6, mkdirSync as mkdirSync4, readFileSync as readFileSync6, realpathSync as realpathSync4, renameSync as renameSync3, unlinkSync as unlinkSync3, writeFileSync as writeFileSync3 } from "node:fs";
+import { chmodSync as chmodSync3, copyFileSync as copyFileSync2, lstatSync as lstatSync6, mkdirSync as mkdirSync4, readFileSync as readFileSync6, realpathSync as realpathSync5, renameSync as renameSync3, unlinkSync as unlinkSync3, writeFileSync as writeFileSync3 } from "node:fs";
 import { dirname as dirname6, isAbsolute as isAbsolute6, join as join6, resolve as resolve5 } from "node:path";
 import { homedir as homedir5 } from "node:os";
 var FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -1884,7 +1923,7 @@ function isAllowedDarwinSystemLink3(dirPath) {
     const priv = lstatSync6("/private");
     if (priv.isSymbolicLink() || !priv.isDirectory())
       return false;
-    const real = realpathSync4(dirPath);
+    const real = realpathSync5(dirPath);
     if (real !== `/private${dirPath}`)
       return false;
     const target = lstatSync6(real);

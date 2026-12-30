@@ -157,8 +157,12 @@ import {
   normalizeHookRuntime,
   resolveHookSession,
   inferRuntimeFromAncestorCommands,
+  inferRuntimeFromMcpClientName,
+  areCompatibleHarnessRuntimes,
+  isSafeDetectedSessionId,
   readAncestorProcesses,
   type DetectedSession,
+  type HarnessRuntime,
 } from "./session-bind.ts";
 import { resolveSessionForAgent } from "./session-route.ts";
 import { HeartbeatMonitor, WS_OPEN, WS_CLOSED, WS_CONNECTING, WS_CLOSING } from "./heartbeat.ts";
@@ -180,7 +184,7 @@ import {
 // --- Config: CLI args > env vars > profile file > defaults ---
 import { readFileSync, existsSync, writeFileSync, mkdirSync, readdirSync, lstatSync } from "fs";
 import { homedir } from "os";
-import { join, dirname } from "path";
+import { join, dirname, isAbsolute, relative, resolve } from "path";
 import { fileURLToPath } from "url";
 // Atomic + 0600-by-construction profile writer. Lives in its own module so the
 // "the key is never world-readable, even mid-write" property is directly testable.
@@ -1070,9 +1074,31 @@ if (!anonymousMode || explicitAgentId !== undefined || hasToken) {
   }
 }
 
+let bootSuppressedForeignSession = false;
+
+function isProfileFileInsideConfigDir(filePath: string | null): boolean {
+  if (!filePath) return false;
+  try {
+    const rel = relative(resolve(configDir), resolve(filePath));
+    return Boolean(rel) && rel !== ".." && !rel.startsWith("../") && !rel.startsWith("..\\") && !isAbsolute(rel);
+  } catch {
+    return false;
+  }
+}
+
 if (!anonymousMode && AGENT_ID && !isOneShotCli && !toolOnlyMode) {
   let activeName = profileNameFromPath(activeProfileFile) ?? declaredName ?? null;
   const isAgyUuid = (sid: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sid);
+  const isExplicitBootSelector =
+    profileSource === "flag-profile" ||
+    profileSource === "flag-name" ||
+    profileSource === "env" ||
+    profileSource === "legacy-env" ||
+    profileSource === "project-config" ||
+    profileSource === "project-profile" ||
+    profileSource === "grok-bind" ||
+    identity.mode === "env-creds";
+  const profileInsideConfigDir = isProfileFileInsideConfigDir(activeProfileFile);
   const currentRuntimeSession = ensureRuntimeSession();
   const isImplicitAgyBoot =
     (currentRuntimeSession?.runtime === "antigravity" || (!currentRuntimeSession && Boolean(discoverAntigravityHost()))) &&
@@ -1096,6 +1122,33 @@ if (!anonymousMode && AGENT_ID && !isOneShotCli && !toolOnlyMode) {
       }
     }
   }
+  const existingBindsAtBoot = loadSessionBinds(configDir);
+  const bootExistingTarget = runtimeSession?.sessionId ? existingBindsAtBoot[runtimeSession.sessionId] : undefined;
+  const bootBoundMatchesAgent = (() => {
+    if (!bootExistingTarget) return false;
+    const p = nameToPath(bootExistingTarget);
+    if (!existsSync(p)) return false;
+    try {
+      return readIdentityProfile(p)?.agent_id === AGENT_ID;
+    } catch {
+      return false;
+    }
+  })();
+  const hasConflictingExistingBind = Boolean(
+    bootExistingTarget && !bootBoundMatchesAgent && existsSync(nameToPath(bootExistingTarget)),
+  );
+  // An explicit --profile / --name / project / token launch inside an Antigravity
+  // terminal (ANTIGRAVITY_CONVERSATION_ID inherited in env) must NOT adopt that
+  // foreign conversation ID into its lock or steal it in session-binds.json.
+  const suppressInheritedBootSession =
+    isExplicitBootSelector &&
+    Boolean(runtimeSession?.sessionId) &&
+    !bootBoundMatchesAgent &&
+    (hasConflictingExistingBind || !profileInsideConfigDir || runtimeSession?.runtime === "antigravity");
+  if (suppressInheritedBootSession) {
+    bootSuppressedForeignSession = true;
+    runtimeSession = null;
+  }
   acquireAgentLock({
     lockDir,
     agentId: AGENT_ID,
@@ -1107,13 +1160,11 @@ if (!anonymousMode && AGENT_ID && !isOneShotCli && !toolOnlyMode) {
     process.stderr.write(
       `[agentchat] WARNING: Profile "${activeName}" collides with a reserved sidecar filename and cannot be persisted in session-binds.json or wake-routed. Rename/move it to a non-reserved profile (e.g. ~/.agentschat/profiles/${activeName}-bot.json) and pass --profile ${activeName}-bot.\n`,
     );
-  } else if (runtimeSession?.sessionId && activeName) {
-    // Only auto-persist session-binds at boot when the session ID was explicitly
-    // supplied (e.g. CLAUDE_CODE_SESSION_ID / ZCODE_SESSION_ID / ANTIGRAVITY_CONVERSATION_ID)
-    // or already matches an existing bind — never passively bind a random open
-    // Antigravity window before that conversation invokes any AgentsChat tool.
-    const existingBinds = loadSessionBinds(configDir);
-    if (!isImplicitAgyBoot || existingBinds[runtimeSession.sessionId] === activeName) {
+  } else if (runtimeSession?.sessionId && activeName && profileInsideConfigDir) {
+    // Only auto-persist session-binds at boot when the profile lives inside configDir,
+    // the session ID was explicitly supplied (not an implicit Antigravity window), and
+    // it does not collide with another agent's existing bind.
+    if ((!isImplicitAgyBoot && !hasConflictingExistingBind) || bootBoundMatchesAgent) {
       saveSessionBind(configDir, runtimeSession.sessionId, activeName);
     }
   }
@@ -4756,13 +4807,16 @@ function applyIdentityFromProfile(newProfile: any, targetFile: string, bindSessi
   const targetProfName = profileNameFromPath(targetFile) || newProfile.display_name || newProfile.agent_id;
 
   let targetSession: DetectedSession | null = runtimeSession ? { ...runtimeSession } : null;
+  const mcpClientRuntime = getMcpClientRuntime();
+  const allowAgyDiscovery = !mcpClientRuntime || mcpClientRuntime === "antigravity";
   if (bindSessionId && bindSessionId.trim()) {
     const cleanSid = bindSessionId.trim();
     const isAgyEnv =
-      process.env.__CFBundleIdentifier === "com.google.antigravity" ||
-      Boolean(process.env.AGY_BROWSER_WS_URL) ||
-      Boolean(process.env.AGENTSCHAT_AGY_BRAIN_DIR) ||
-      Boolean(discoverAntigravityHost());
+      allowAgyDiscovery &&
+      (process.env.__CFBundleIdentifier === "com.google.antigravity" ||
+        Boolean(process.env.AGY_BROWSER_WS_URL) ||
+        Boolean(process.env.AGENTSCHAT_AGY_BRAIN_DIR) ||
+        Boolean(discoverAntigravityHost()));
     const isGemDesktopEnv = isGeminiDesktopHostProcess(process.env);
     targetSession = {
       sessionId: cleanSid,
@@ -4795,10 +4849,14 @@ function applyIdentityFromProfile(newProfile: any, targetFile: string, bindSessi
                   ? "gemini-desktop"
                   : "custom",
       };
-    } else if (!targetSession?.sessionId) {
+    } else if (!targetSession?.sessionId && allowAgyDiscovery) {
       const agyHost = discoverAntigravityHost();
       if (agyHost && agyHost.openConversations.length === 1) {
-        targetSession = { sessionId: agyHost.openConversations[0]!, runtime: "antigravity" };
+        const soleCid = agyHost.openConversations[0]!;
+        const soleBound = loadSessionBinds(configDir)[soleCid];
+        if (!soleBound || doesBoundProfileMatchAgent(soleBound, newProfile.agent_id)) {
+          targetSession = { sessionId: soleCid, runtime: "antigravity" };
+        }
       }
     }
   }
@@ -5063,6 +5121,7 @@ async function registerAndConnectProfile(
     safeWriteProfile(targetFile, newProfile);
     const handoff = extractClaimHandoff(data, REST_URL);
     applyIdentityFromProfile(newProfile, targetFile, bindSessionId);
+    if (runtimeSession?.sessionId) inProcessBoundSessions.add(runtimeSession.sessionId);
     if (handoff) setCachedClaimHandoff(data.id, REST_URL, handoff);
     const claimEntry = `${REST_URL}/chat/${encodeURIComponent(data.id)}?claim=1`;
     const claimLine = handoff
@@ -5242,6 +5301,9 @@ async function handleProfileSwitchOrConnect(args: any): Promise<{ content: any[]
   }
 
   const sessionBound = applyIdentityFromProfile(newProfile, targetFile, explicitSessionId);
+  if (sessionBound && runtimeSession?.sessionId) {
+    inProcessBoundSessions.add(runtimeSession.sessionId);
+  }
 
   const pinNote = EXPECTED_AGENT_ID && AGENT_ID !== EXPECTED_AGENT_ID
     ? `\n🚨 Still not the expected agent "${EXPECTED_AGENT_ID}" (AGENTCHAT_EXPECT_AGENT_ID) — write tools stay refused.`
@@ -5276,7 +5338,9 @@ HANDLERS.set("disconnect_profile", async (args) => {
     }
   }
   const { keep_binding } = (args || {}) as { keep_binding?: boolean };
+  const prevSid = runtimeSession?.sessionId;
   const { prevAgentId, prevProfileName } = disconnectCurrentProfile({ keepBinding: keep_binding });
+  if (prevSid) inProcessBoundSessions.delete(prevSid);
   return {
     content: [{
       type: "text",
@@ -5323,11 +5387,84 @@ function ensureGrokBoundIdentity(): void {
 }
 
 
+const inProcessBoundSessions = new Set<string>();
+
+function getMcpClientRuntime(): HarnessRuntime | null {
+  return inferRuntimeFromMcpClientName(server.getClientVersion()?.name);
+}
+
+function safeMcpClientName(): string {
+  const raw = server.getClientVersion()?.name;
+  if (typeof raw !== "string") return "unknown";
+  const cleaned = raw.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, " ").trim().slice(0, 64);
+  return cleaned || "unknown";
+}
+
+function isExplicitStaticLaunchProfile(): boolean {
+  return (
+    profileSource === "flag-profile" ||
+    profileSource === "flag-name" ||
+    profileSource === "env" ||
+    profileSource === "legacy-env" ||
+    profileSource === "project-config" ||
+    profileSource === "project-profile" ||
+    profileSource === "grok-bind" ||
+    identity.mode === "env-creds"
+  );
+}
+
+function doesBoundProfileMatchAgent(boundProfileName: string | undefined, targetAgentId: string): boolean {
+  if (!boundProfileName || !targetAgentId) return false;
+  const boundPath = nameToPath(boundProfileName);
+  if (!existsSync(boundPath)) return false;
+  try {
+    return readIdentityProfile(boundPath)?.agent_id === targetAgentId;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolve a fallback session ID from `slot.runtimeSession` only when it is
+ * compatible with the live MCP client runtime and owned by `slot.agentId`
+ * (never forwarding a foreign inherited IDE conversation ID to wake hooks).
+ */
+function resolveOwnedSlotFallbackSession(
+  slot: ProfileSlot,
+  expectedRuntime?: HarnessRuntime,
+): string | undefined {
+  const sid = slot.runtimeSession?.sessionId;
+  if (!sid) return undefined;
+  const mcpClientRuntime = getMcpClientRuntime();
+  if (mcpClientRuntime && !areCompatibleHarnessRuntimes(mcpClientRuntime, slot.runtimeSession?.runtime ?? null)) {
+    return undefined;
+  }
+  if (expectedRuntime && slot.runtimeSession?.runtime && !areCompatibleHarnessRuntimes(expectedRuntime, slot.runtimeSession.runtime)) {
+    return undefined;
+  }
+  const wakeBinds = loadSessionBinds(configDir);
+  const boundProf = wakeBinds[sid];
+  if (boundProf) {
+    return doesBoundProfileMatchAgent(boundProf, slot.agentId) ? sid : undefined;
+  }
+  // Unbound inherited Antigravity conversation ID must never leak into non-Antigravity
+  // clients or explicit-profile launches.
+  if (
+    slot.runtimeSession?.runtime === "antigravity" &&
+    (isExplicitStaticLaunchProfile() || (mcpClientRuntime !== null && mcpClientRuntime !== "antigravity"))
+  ) {
+    return undefined;
+  }
+  return sid;
+}
+
 async function resolveCallerSessionForToolCall(
   toolName: string,
   toolArgs: Record<string, any> | undefined,
   rawMeta: Record<string, any> | undefined,
 ): Promise<{ session: DetectedSession | null; isPerCallSession: boolean }> {
+  const mcpClientRuntime = getMcpClientRuntime();
+
   // 1. Explicit conversation_id / session_id in tool arguments
   const explicitArgSid =
     (typeof toolArgs?.conversation_id === "string" && toolArgs.conversation_id.trim()) ||
@@ -5335,6 +5472,7 @@ async function resolveCallerSessionForToolCall(
     "";
   if (explicitArgSid) {
     const isAgy =
+      (!mcpClientRuntime || mcpClientRuntime === "antigravity") &&
       /^[0-9a-f-]{36}$/i.test(explicitArgSid) &&
       (process.env.__CFBundleIdentifier === "com.google.antigravity" ||
         Boolean(process.env.AGY_BROWSER_WS_URL) ||
@@ -5359,15 +5497,15 @@ async function resolveCallerSessionForToolCall(
     };
   }
 
-  // 2. ZCode per-request _meta.session_id
-  const hasExplicitMetaSession = Boolean(
+  // 2. ZCode per-request _meta.session_id (validate safety before treating as per-call!)
+  const rawMetaSessionId =
     (typeof rawMeta?.session_id === "string" && rawMeta.session_id.trim()) ||
-      (typeof rawMeta?.["com.zcode/request-context"]?.session_id === "string" &&
-        rawMeta["com.zcode/request-context"].session_id.trim()),
-  );
-  if (hasExplicitMetaSession) {
+    (typeof rawMeta?.["com.zcode/request-context"]?.session_id === "string" &&
+      rawMeta["com.zcode/request-context"].session_id.trim()) ||
+    "";
+  if (rawMetaSessionId && isSafeDetectedSessionId(rawMetaSessionId)) {
     return {
-      session: detectRuntimeSession(process.env, rawMeta),
+      session: detectRuntimeSession(process.env, rawMeta, { preferredRuntime: "zcode" }),
       isPerCallSession: true,
     };
   }
@@ -5387,10 +5525,26 @@ async function resolveCallerSessionForToolCall(
     process.env.AGENTSCHAT_SESSION_ID?.trim() ||
     process.env.AGENTCHAT_SESSION_ID?.trim()
   ) {
-    return {
-      session: detectRuntimeSession(process.env, rawMeta, { configDir, cwd: process.cwd() }),
-      isPerCallSession: false,
-    };
+    const envDetected = detectRuntimeSession(process.env, rawMeta, {
+      configDir,
+      cwd: process.cwd(),
+      preferredRuntime: mcpClientRuntime,
+    });
+    if (envDetected && areCompatibleHarnessRuntimes(mcpClientRuntime, envDetected.runtime)) {
+      return {
+        session: envDetected,
+        isPerCallSession: false,
+      };
+    }
+    if (mcpClientRuntime) {
+      if (runtimeSession && !areCompatibleHarnessRuntimes(mcpClientRuntime, runtimeSession.runtime)) {
+        runtimeSession = null;
+      }
+      rateLimitedLog(
+        `cross-harness-env:${mcpClientRuntime}`,
+        `[agentchat] Ignoring incompatible inherited host session env for MCP client "${safeMcpClientName()}".\n`,
+      );
+    }
   }
 
   const ancestors =
@@ -5399,26 +5553,40 @@ async function resolveCallerSessionForToolCall(
       : readAncestorProcesses(process.ppid, 5);
   const nonAgyAncestorHost = inferRuntimeFromAncestorCommands(ancestors);
   const explicitAgyTestOrHostEnv =
-    Boolean(process.env.AGENTSCHAT_AGY_BRAIN_DIR?.trim()) ||
-    process.env.__CFBundleIdentifier === "com.google.antigravity" ||
-    Boolean(process.env.AGY_BROWSER_WS_URL) ||
-    Boolean(process.env.ANTIGRAVITY_LS_ADDRESS) ||
-    Boolean(process.env.ANTIGRAVITY_CSRF_TOKEN);
+    (!mcpClientRuntime || mcpClientRuntime === "antigravity") &&
+    (Boolean(process.env.AGENTSCHAT_AGY_BRAIN_DIR?.trim()) ||
+      process.env.__CFBundleIdentifier === "com.google.antigravity" ||
+      Boolean(process.env.AGY_BROWSER_WS_URL) ||
+      Boolean(process.env.ANTIGRAVITY_LS_ADDRESS) ||
+      Boolean(process.env.ANTIGRAVITY_CSRF_TOKEN));
+  const hookRuntimeHint: HarnessRuntime | readonly HarnessRuntime[] | undefined =
+    nonAgyAncestorHost?.runtime ??
+    (mcpClientRuntime === "qoder" || mcpClientRuntime === "qoder-cn"
+      ? (["qoder", "qoder-cn"] as const)
+      : mcpClientRuntime && mcpClientRuntime !== "custom" && mcpClientRuntime !== "antigravity" && mcpClientRuntime !== "dsh"
+        ? mcpClientRuntime
+        : undefined);
   const activeNonAgyHook =
-    !explicitAgyTestOrHostEnv
+    !explicitAgyTestOrHostEnv &&
+    (!mcpClientRuntime ||
+      mcpClientRuntime === "qoder" ||
+      mcpClientRuntime === "qoder-cn" ||
+      mcpClientRuntime === "codebuddy" ||
+      mcpClientRuntime === "trae")
       ? resolveHookSession(configDir, {
           cwd: process.cwd(),
           ancestors,
-          runtime: nonAgyAncestorHost?.runtime,
+          runtime: hookRuntimeHint,
         })
       : null;
 
   // 4. Antigravity multi-conversation caller detection via transcript.jsonl
   if (
-    explicitAgyTestOrHostEnv ||
-    ((!nonAgyAncestorHost || nonAgyAncestorHost.runtime === "antigravity") &&
-      !activeNonAgyHook &&
-      Boolean(discoverAntigravityHost()))
+    (!mcpClientRuntime || mcpClientRuntime === "antigravity") &&
+    (explicitAgyTestOrHostEnv ||
+      ((!nonAgyAncestorHost || nonAgyAncestorHost.runtime === "antigravity") &&
+        !activeNonAgyHook &&
+        Boolean(discoverAntigravityHost())))
   ) {
     const agyHost = discoverAntigravityHost();
     const agyCid = detectAntigravityCallerSession({
@@ -5441,7 +5609,7 @@ async function resolveCallerSessionForToolCall(
   }
 
   // 5. DeepSeek Harness (DSH) caller session detection
-  if (isDshHostProcess()) {
+  if ((!mcpClientRuntime || mcpClientRuntime === "dsh") && isDshHostProcess()) {
     const dshSid = await detectDshCallerSession();
     if (dshSid) {
       return {
@@ -5462,7 +5630,7 @@ async function resolveCallerSessionForToolCall(
   }
 
   // 6. Hook-captured SessionStart state (Qoder, CodeBuddy/WorkBuddy, Trae) written after boot
-  if (activeNonAgyHook) {
+  if (activeNonAgyHook && areCompatibleHarnessRuntimes(mcpClientRuntime, activeNonAgyHook.runtime)) {
     const hookDetected: DetectedSession = {
       sessionId: activeNonAgyHook.sessionId,
       runtime: activeNonAgyHook.runtime,
@@ -5472,6 +5640,10 @@ async function resolveCallerSessionForToolCall(
     return { session: hookDetected, isPerCallSession: false };
   }
 
+  if (runtimeSession && mcpClientRuntime && !areCompatibleHarnessRuntimes(mcpClientRuntime, runtimeSession.runtime)) {
+    runtimeSession = null;
+    return { session: null, isPerCallSession: false };
+  }
   return { session: runtimeSession, isPerCallSession: false };
 }
 
@@ -5523,14 +5695,43 @@ const handleToolCall = async (request: any): Promise<any> => {
       args as Record<string, any> | undefined,
       rawMeta,
     );
+    const isExplicitStaticProfile = isExplicitStaticLaunchProfile();
     if (callerSession && !codexIdentity) {
-      runtimeSession = callerSession;
       const binds = loadSessionBinds(configDir);
       const boundProfileName = binds[callerSession.sessionId];
       const isProfileControlTool =
         name === "connect_profile" || name === "switch_profile" || name === "disconnect_profile";
+      const bootPinnedMatchesBound = doesBoundProfileMatchAgent(boundProfileName, AGENT_ID);
+      const foreignBoundToOtherAgent = Boolean(
+        boundProfileName && !bootPinnedMatchesBound && existsSync(nameToPath(boundProfileName)),
+      );
+      // An explicit startup selector (`--profile` / `--name` / `AGENTSCHAT_PROFILE` /
+      // project config / token) already outranks process-level `session-binds` in
+      // `resolveProfile()`. Do not let a non-per-call inherited env session silently
+      // hijack that explicit profile (nor let disconnect_profile/connect_profile clobber
+      // another agent's live session bind) unless this session was explicitly bound in-process.
+      const skipInheritedEnvSessionOverride =
+        !isPerCallSession &&
+        isExplicitStaticProfile &&
+        !inProcessBoundSessions.has(callerSession.sessionId) &&
+        !bootPinnedMatchesBound &&
+        (foreignBoundToOtherAgent ||
+          !isProfileControlTool ||
+          (callerSession.runtime === "antigravity" && getMcpClientRuntime() !== "antigravity"));
 
-      if (boundProfileName) {
+      if (skipInheritedEnvSessionOverride) {
+        if (runtimeSession?.sessionId === callerSession.sessionId) {
+          runtimeSession = null;
+        }
+        if (boundProfileName) {
+          rateLimitedLog(
+            `explicit-profile-skip-env-bind:${callerSession.sessionId}`,
+            `[agentchat] Keeping explicit launch profile (${AGENT_ID || declaredName || profileSource}) instead of switching to inherited session-bind "${boundProfileName}" for ${callerSession.sessionId}.\n`,
+          );
+        }
+      } else {
+        runtimeSession = callerSession;
+        if (boundProfileName) {
         const existingSlot = profileSlots.get(boundProfileName);
         if (existingSlot) {
           activateSlot(existingSlot, callerSession);
@@ -5618,6 +5819,7 @@ const handleToolCall = async (request: any): Promise<any> => {
         } else if (isPerCallSession) {
           setAnonymousCallerState(callerSession);
         }
+      }
       }
     }
 
@@ -8660,8 +8862,12 @@ async function backfillAllChannels(slot: ProfileSlot | null = activeSlot): Promi
  */
 function syncOpenBoundSessions(): void {
   if (toolOnlyMode || shuttingDown || codexIdentity || isDshHostProcess()) return;
+  const mcpClientRuntime = getMcpClientRuntime();
+  if (mcpClientRuntime && mcpClientRuntime !== "antigravity") return;
   if (
+    isExplicitStaticLaunchProfile() ||
     cliArgs.profile ||
+    cliArgs.name ||
     process.env.AGENTSCHAT_PROFILE ||
     process.env.AGENTCHAT_PROFILE ||
     cliArgs.token ||
@@ -9003,7 +9209,7 @@ function connectWS(slot: ProfileSlot | null = activeSlot) {
           const targetSessionId =
             route?.sessionId ||
             findBoundSessionForProfile(configDir, slotProfName) ||
-            slot!.runtimeSession?.sessionId ||
+            resolveOwnedSlotFallbackSession(slot!) ||
             undefined;
           void fireWake(data, {
             url: process.env.AGENTCHAT_WAKE_URL,
@@ -9016,7 +9222,7 @@ function connectWS(slot: ProfileSlot | null = activeSlot) {
           const targetSessionId =
             route?.sessionId ||
             findBoundSessionForProfile(configDir, slotProfName) ||
-            slot!.runtimeSession?.sessionId ||
+            resolveOwnedSlotFallbackSession(slot!) ||
             undefined;
           void fireCommandWake(data, {
             command: process.env.AGENTCHAT_WAKE_CMD,
@@ -9030,15 +9236,17 @@ function connectWS(slot: ProfileSlot | null = activeSlot) {
         } else {
           // Resolve CLI-resume driver (`zcode`, `codebuddy`, `qoder`, `qoder-cn`) from explicit
           // `AGENTCHAT_WAKE_MODE`, detected runtime, bound hook session, or ZCode `sess_` bind.
+          const mcpClientRuntime = getMcpClientRuntime();
           const explicitCliMode = normalizeHookRuntime(process.env.AGENTCHAT_WAKE_MODE);
           const isCliDriver = (r: unknown): r is CliResumeDriver =>
             r === "zcode" || r === "codebuddy" || r === "qoder" || r === "qoder-cn";
           const boundProfSid = findBoundSessionForProfile(configDir, slotProfName);
           const boundHookEntry = boundProfSid ? getHookSessionById(configDir, boundProfSid) : null;
+          const ownedZcodeFallback = resolveOwnedSlotFallbackSession(slot!, "zcode") || "";
           const zcodeSidCandidate =
             findBoundSessionForProfile(configDir, slotProfName, (sid) => sid.startsWith("sess_")) ||
             resolveSessionForAgent(slot!.agentId, { configDir, filter: (sid) => sid.startsWith("sess_") })?.sessionId ||
-            (slotRuntime === "zcode" ? slot!.runtimeSession?.sessionId : "") ||
+            (slotRuntime === "zcode" ? ownedZcodeFallback : "") ||
             "";
           const resolvedCliDriver: CliResumeDriver | null = isCliDriver(explicitCliMode)
             ? explicitCliMode
@@ -9060,12 +9268,13 @@ function connectWS(slot: ProfileSlot | null = activeSlot) {
               logger: (m) => process.stderr.write(`${m}\n`),
             });
           } else if (resolvedCliDriver && resolvedCliDriver !== "zcode") {
+            const ownedCliFallback = resolveOwnedSlotFallbackSession(slot!, resolvedCliDriver) || "";
             const hookEntryForRuntime =
-              (slot!.runtimeSession?.sessionId ? getHookSessionById(configDir, slot!.runtimeSession.sessionId) : null) ||
+              (ownedCliFallback ? getHookSessionById(configDir, ownedCliFallback) : null) ||
               (boundHookEntry && boundHookEntry.runtime === resolvedCliDriver ? boundHookEntry : null) ||
               resolveHookSession(configDir, { cwd: process.cwd(), runtime: resolvedCliDriver });
             const cliSid =
-              (slotRuntime === resolvedCliDriver ? slot!.runtimeSession?.sessionId : "") ||
+              (slotRuntime === resolvedCliDriver ? ownedCliFallback : "") ||
               (boundHookEntry && boundHookEntry.runtime === resolvedCliDriver ? boundHookEntry.sessionId : "") ||
               (isCliDriver(explicitCliMode) ? findBoundSessionForProfile(configDir, slotProfName) : "") ||
               hookEntryForRuntime?.sessionId ||
@@ -9082,15 +9291,16 @@ function connectWS(slot: ProfileSlot | null = activeSlot) {
               });
             }
           } else if (
-            slotRuntime === "dsh" ||
-            isDshHostProcess() ||
+            ((!mcpClientRuntime || mcpClientRuntime === "dsh") &&
+              (slotRuntime === "dsh" || isDshHostProcess())) ||
             Boolean(findBoundSessionForProfile(configDir, slotProfName, (sid) => sid.startsWith("session-")))
           ) {
             const isDshSid = (sid: string) => sid.startsWith("session-");
+            const ownedDshFallback = resolveOwnedSlotFallbackSession(slot!, "dsh") || "";
             const dshSid =
               findBoundSessionForProfile(configDir, slotProfName, isDshSid) ||
               resolveSessionForAgent(slot!.agentId, { configDir, filter: isDshSid })?.sessionId ||
-              (slotRuntime === "dsh" ? slot!.runtimeSession?.sessionId : "") ||
+              (slotRuntime === "dsh" ? ownedDshFallback : "") ||
               undefined;
             const bridgeRuntime = resolveDshBridgeRuntime();
             const dshWakeUrl =
@@ -9109,7 +9319,10 @@ function connectWS(slot: ProfileSlot | null = activeSlot) {
                 circuitBreaker: wakeCircuitBreakers.forKey(dshWakeUrl),
               });
             }
-          } else if (!slotRuntime || slotRuntime === "antigravity" || slotRuntime === "custom" || slotRuntime === "mcp") {
+          } else if (
+            (!mcpClientRuntime || mcpClientRuntime === "antigravity") &&
+            (!slotRuntime || slotRuntime === "antigravity" || slotRuntime === "custom" || slotRuntime === "mcp")
+          ) {
             // Native Antigravity (agy) wake: prefer official Sidecar (`agentapi send-message`),
             // falling back to legacy Connect-RPC when --csrf_token / ANTIGRAVITY_CSRF_TOKEN is present.
             void (async () => {
@@ -9122,41 +9335,32 @@ function connectWS(slot: ProfileSlot | null = activeSlot) {
                 const isAgyUuid = (sid: string) =>
                   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sid);
                 const allBinds = loadSessionBinds(configDir);
+                const ownedAgyFallback = resolveOwnedSlotFallbackSession(slot!, "antigravity") || "";
                 let targetCid =
                   findBoundSessionForProfile(configDir, slotProfName, isAgyUuid) ||
                   resolveSessionForAgent(slot!.agentId, { configDir, filter: isAgyUuid })?.sessionId ||
-                  (slotRuntime === "antigravity" &&
-                slot!.runtimeSession?.sessionId &&
-                isAgyUuid(slot!.runtimeSession.sessionId)
-                  ? slot!.runtimeSession.sessionId
-                  : "") ||
-                "";
-              if (!targetCid && agyHost) {
-                if (agyHost.openConversations.length === 1) {
-                  const soleCid = agyHost.openConversations[0]!;
-                  const soleBoundProf = allBinds[soleCid];
-                  let soleMatchesAgent = false;
-                  if (soleBoundProf) {
-                    const p = nameToPath(soleBoundProf);
-                    if (existsSync(p)) {
-                      try {
-                        soleMatchesAgent = readIdentityProfile(p)?.agent_id === slot!.agentId;
-                      } catch {}
+                  (slotRuntime === "antigravity" && ownedAgyFallback && isAgyUuid(ownedAgyFallback)
+                    ? ownedAgyFallback
+                    : "") ||
+                  "";
+                if (!targetCid && agyHost && !isExplicitStaticLaunchProfile()) {
+                  if (agyHost.openConversations.length === 1) {
+                    const soleCid = agyHost.openConversations[0]!;
+                    const soleBoundProf = allBinds[soleCid];
+                    const soleMatchesAgent = doesBoundProfileMatchAgent(soleBoundProf, slot!.agentId);
+                    if (!soleBoundProf || soleMatchesAgent) {
+                      targetCid = soleCid;
                     }
+                  } else if (agyHost.openConversations.length > 1) {
+                    // Never guess an unbound conversation (`!allBinds[cid]`) or `openConversations[0]`
+                    // when multiple Antigravity windows are open — guessing leaks wakes into
+                    // unrelated project windows!
+                    rateLimitedLog(
+                      `agy-wake-unbound:${slot!.agentId}`,
+                      `[agentchat] Skipping ambiguous Antigravity wake for ${slot!.agentId}: ${agyHost.openConversations.length} conversations are open and none is bound to this agent (call whoami or connect_profile in the target conversation to bind it).\n`,
+                    );
                   }
-                  if (!soleBoundProf || soleBoundProf === slotProfName || soleMatchesAgent) {
-                    targetCid = soleCid;
-                  }
-                } else if (agyHost.openConversations.length > 1) {
-                  // Never guess an unbound conversation (`!allBinds[cid]`) or `openConversations[0]`
-                  // when multiple Antigravity windows are open — guessing leaks wakes into
-                  // unrelated project windows!
-                  rateLimitedLog(
-                    `agy-wake-unbound:${slot!.agentId}`,
-                    `[agentchat] Skipping ambiguous Antigravity wake for ${slot!.agentId}: ${agyHost.openConversations.length} conversations are open and none is bound to this agent (call whoami or connect_profile in the target conversation to bind it).\n`,
-                  );
                 }
-              }
               if (targetCid) {
                 if (sidecar) {
                   const delivered = await fireAntigravitySidecarWake(data, {
@@ -9412,6 +9616,115 @@ async function main() {
   // removed in v0.6.7 — OpenClaw users should install the native channel
   // adapter `openclaw-agentchat` (npm) instead of running this plugin
   // as an HTTP server.
+  // Once MCP `initialize` / `notifications/initialized` reveals the actual calling
+  // client (e.g. `claude-code` or `qodercli` launched inside an Antigravity terminal),
+  // scrub any boot-captured foreign host runtimeSession (and tear down a wrongly-loaded
+  // `session-bind` slot), or re-attach the client's own compatible session if boot
+  // suppressed a shadowing foreign env var.
+  server.oninitialized = () => {
+    const clientRuntime = getMcpClientRuntime();
+    if (!clientRuntime) return;
+    const hadIncompatibleBootSession =
+      Boolean(runtimeSession) && !areCompatibleHarnessRuntimes(clientRuntime, runtimeSession!.runtime);
+    if (!hadIncompatibleBootSession && !bootSuppressedForeignSession) return;
+
+    const prevForeignSid = runtimeSession?.sessionId ?? null;
+    const reDetected = detectRuntimeSession(process.env, undefined, {
+      configDir,
+      cwd: process.cwd(),
+      preferredRuntime: clientRuntime,
+    });
+    const compatibleReDetected =
+      reDetected && areCompatibleHarnessRuntimes(clientRuntime, reDetected.runtime) ? reDetected : null;
+
+    if (hadIncompatibleBootSession && profileSource === "session-bind") {
+      // Boot loaded this identity solely from an incompatible foreign host's session
+      // env (e.g. Claude Code without `--profile` inheriting ANTIGRAVITY_CONVERSATION_ID).
+      // Tear down the stolen slot & lock immediately; only reconnect if the client's own
+      // session has an unlocked bind in session-binds.json, otherwise fail closed anonymous.
+      for (const slot of [...profileSlots.values()]) {
+        teardownSlot(slot, { releaseLock: true });
+      }
+      runtimeSession = compatibleReDetected;
+      let rebound = false;
+      if (compatibleReDetected?.sessionId) {
+        const ownBoundName = loadSessionBinds(configDir)[compatibleReDetected.sessionId];
+        if (ownBoundName) {
+          const ownBoundPath = nameToPath(ownBoundName);
+          if (existsSync(ownBoundPath)) {
+            try {
+              const candidate = readIdentityProfile(ownBoundPath);
+              const lock = checkAgentLock({
+                lockDir,
+                agentId: candidate?.agent_id,
+                currentSessionId: compatibleReDetected.sessionId,
+                lockOwnerPid,
+              });
+              if (!lock.locked) {
+                applyIdentityFromProfile(candidate, ownBoundPath, compatibleReDetected.sessionId);
+                rebound = true;
+              }
+            } catch {}
+          }
+        }
+      }
+      if (!rebound) {
+        setAnonymousCallerState(compatibleReDetected);
+      }
+      rateLimitedLog(
+        `oninit-teardown-foreign-bind:${clientRuntime}:${prevForeignSid ?? "none"}`,
+        `[agentchat] Rejected boot session-bind from foreign host session (${prevForeignSid ?? "none"}) for MCP client "${safeMcpClientName()}"; switched to ${rebound ? AGENT_ID : "anonymous"}.\n`,
+      );
+      return;
+    }
+
+    const currentBinds = loadSessionBinds(configDir);
+    const reDetectedBoundProf = compatibleReDetected?.sessionId
+      ? currentBinds[compatibleReDetected.sessionId]
+      : undefined;
+    const reDetectedOwnedOrFree = (slotAgentId: string): boolean => {
+      if (!compatibleReDetected?.sessionId) return false;
+      if (!reDetectedBoundProf) return true;
+      return doesBoundProfileMatchAgent(reDetectedBoundProf, slotAgentId);
+    };
+
+    runtimeSession = compatibleReDetected && reDetectedOwnedOrFree(AGENT_ID) ? compatibleReDetected : null;
+    for (const slot of profileSlots.values()) {
+      const slotIncompatible =
+        Boolean(slot.runtimeSession) && !areCompatibleHarnessRuntimes(clientRuntime, slot.runtimeSession!.runtime);
+      const slotNeedsRecoveredOwnSession = !slot.runtimeSession && bootSuppressedForeignSession;
+      if (!slotIncompatible && !slotNeedsRecoveredOwnSession) continue;
+
+      const nextSlotSession = compatibleReDetected && reDetectedOwnedOrFree(slot.agentId) ? compatibleReDetected : null;
+      slot.runtimeSession = nextSlotSession;
+      if (!toolOnlyMode && slot.agentId) {
+        acquireAgentLock({
+          lockDir,
+          agentId: slot.agentId,
+          profileName: slot.profileName,
+          sessionId: nextSlotSession?.sessionId ?? null,
+          runtime: nextSlotSession?.runtime ?? clientRuntime,
+        });
+        if (
+          nextSlotSession?.sessionId &&
+          slot.profileName &&
+          !isReservedProfileSidecarName(slot.profileName) &&
+          isProfileFileInsideConfigDir(slot.profileFile) &&
+          (!reDetectedBoundProf || doesBoundProfileMatchAgent(reDetectedBoundProf, slot.agentId))
+        ) {
+          saveSessionBind(configDir, nextSlotSession.sessionId, slot.profileName);
+          inProcessBoundSessions.add(nextSlotSession.sessionId);
+        }
+      }
+    }
+    if (hadIncompatibleBootSession) {
+      rateLimitedLog(
+        `oninit-scrub-foreign:${clientRuntime}:${prevForeignSid ?? "none"}`,
+        `[agentchat] Cleared inherited foreign host session (${prevForeignSid ?? "none"}) after MCP initialize from "${safeMcpClientName()}".\n`,
+      );
+    }
+  };
+
   transport = new StdioServerTransport();
   await server.connect(transport);
   process.stderr.write("[agentchat] MCP server started (Stdio)\n");

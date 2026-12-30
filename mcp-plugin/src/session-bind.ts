@@ -661,7 +661,7 @@ export function findBoundSessionForProfile(
   return matches.length > 0 ? matches[matches.length - 1]! : null;
 }
 
-function isSafeDetectedSessionId(sid: string): boolean {
+export function isSafeDetectedSessionId(sid: string): boolean {
   return isValidBindToken(sid) && sid !== "." && !sid.includes("..") && !sid.includes("/") && !sid.includes("\\") && !isUnsafeBindKey(sid);
 }
 
@@ -782,6 +782,100 @@ export function inferRuntimeFromAncestorCommands(
     }
   }
   return null;
+}
+
+/**
+ * Infer the calling MCP host's runtime from MCP `initialize.params.clientInfo.name`.
+ * Returns `null` for generic/unknown clients (e.g. `test-client`, `mcp-inspector`)
+ * so callers fall back to existing heuristics; returns a concrete runtime when the
+ * MCP client explicitly identifies itself so inherited parent-IDE env vars (such as
+ * `ANTIGRAVITY_CONVERSATION_ID` leaked into a terminal running `claude-code`) cannot
+ * hijack identity across harnesses.
+ */
+export function inferRuntimeFromMcpClientName(clientName?: string | null): HarnessRuntime | null {
+  if (typeof clientName !== "string") return null;
+  const norm = clientName.trim().toLowerCase();
+  if (!norm) return null;
+  if (
+    norm === "claude-code" ||
+    norm === "claude" ||
+    norm === "claude-desktop" ||
+    norm === "claude desktop" ||
+    norm === "claude-ai" ||
+    norm.startsWith("claude-code")
+  ) {
+    return "claude-code";
+  }
+  if (norm === "zcode" || norm.startsWith("zcode-") || norm.startsWith("zcode/")) return "zcode";
+  if (norm === "qoder-cn" || norm === "qoderclicn" || norm.startsWith("qoder-cn-") || norm.startsWith("qoder-cn/")) {
+    return "qoder-cn";
+  }
+  if (norm === "qoder" || norm === "qodercli" || norm.startsWith("qoder-") || norm.startsWith("qoder/")) {
+    return "qoder";
+  }
+  if (norm === "codebuddy" || norm === "workbuddy" || norm.startsWith("codebuddy-") || norm.startsWith("workbuddy-")) {
+    return "codebuddy";
+  }
+  if (norm === "trae" || norm.startsWith("trae-")) return "trae";
+  if (norm === "dsh" || norm === "deepseek-harness" || norm.startsWith("dsh-")) return "dsh";
+  if (
+    norm === "gemini-desktop" ||
+    norm === "gemini-macos" ||
+    norm.startsWith("gemini-desktop-") ||
+    norm.startsWith("gemini-macos-")
+  ) {
+    return "gemini-desktop";
+  }
+  if (
+    norm === "antigravity" ||
+    norm === "cascade" ||
+    norm === "codeium" ||
+    norm.startsWith("antigravity-") ||
+    norm.startsWith("antigravity/")
+  ) {
+    return "antigravity";
+  }
+  if (
+    norm === "codex" ||
+    norm === "codex-mcp-client" ||
+    norm.startsWith("codex-") ||
+    norm === "grok" ||
+    norm.startsWith("grok-") ||
+    norm === "muse" ||
+    norm.startsWith("muse-") ||
+    norm === "openclaw" ||
+    norm.startsWith("openclaw-") ||
+    norm === "cursor" ||
+    norm.startsWith("cursor-") ||
+    norm === "windsurf" ||
+    norm === "cline" ||
+    norm === "copilot" ||
+    norm.startsWith("github-copilot") ||
+    norm.startsWith("real-bridge-")
+  ) {
+    return "custom";
+  }
+  return null;
+}
+
+/**
+ * Return true when an MCP client's declared runtime is compatible with a detected
+ * session runtime (allowing Qoder / Qoder CN siblings and explicit `custom` overrides).
+ */
+export function areCompatibleHarnessRuntimes(
+  clientRuntime: HarnessRuntime | null | undefined,
+  detectedRuntime: HarnessRuntime | null | undefined,
+): boolean {
+  if (!clientRuntime || !detectedRuntime) return true;
+  if (clientRuntime === detectedRuntime) return true;
+  if (detectedRuntime === "custom") return true;
+  if (
+    (clientRuntime === "qoder" && detectedRuntime === "qoder-cn") ||
+    (clientRuntime === "qoder-cn" && detectedRuntime === "qoder")
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /** Read up to `maxHops` ancestor processes (`pid`, `command`) nearest-parent-first. */
@@ -1040,9 +1134,15 @@ export function resolveHookSession(
 export function detectRuntimeSession(
   env: Record<string, string | undefined> = process.env,
   meta?: Record<string, any> | null,
-  opts?: { configDir?: string; cwd?: string; ancestors?: readonly AncestorProcessInfo[] },
+  opts?: {
+    configDir?: string;
+    cwd?: string;
+    ancestors?: readonly AncestorProcessInfo[];
+    preferredRuntime?: HarnessRuntime | null;
+  },
 ): DetectedSession | null {
-  if (env.AGENTSCHAT_DSH_HEALTH_URL?.trim() || env.AGENTSCHAT_DSH_HOME?.trim()) {
+  const preferredRuntime = opts?.preferredRuntime ?? null;
+  if ((!preferredRuntime || preferredRuntime === "dsh") && (env.AGENTSCHAT_DSH_HEALTH_URL?.trim() || env.AGENTSCHAT_DSH_HOME?.trim())) {
     return null;
   }
 
@@ -1059,40 +1159,6 @@ export function detectRuntimeSession(
     return { sessionId: metaSessionId, runtime: "zcode", ...(workspacePath ? { workspacePath } : {}) };
   }
 
-  // 2. ZCode environment variable
-  const zcodeEnvSid = env.ZCODE_SESSION_ID?.trim() || "";
-  if (isSafeDetectedSessionId(zcodeEnvSid)) {
-    const workspacePath = cleanDetectedWorkspacePath(env.ZCODE_PROJECT_DIR);
-    return { sessionId: zcodeEnvSid, runtime: "zcode", ...(workspacePath ? { workspacePath } : {}) };
-  }
-
-  // 3. Antigravity explicit environment variable
-  const agySid = env.ANTIGRAVITY_CONVERSATION_ID?.trim() || "";
-  if (isSafeDetectedSessionId(agySid)) {
-    return { sessionId: agySid, runtime: "antigravity" };
-  }
-
-  // 4. Claude Code environment variable
-  const claudeSid = (env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID || "").trim();
-  if (isSafeDetectedSessionId(claudeSid)) {
-    const workspacePath = cleanDetectedWorkspacePath(env.CLAUDE_PROJECT_DIR);
-    return { sessionId: claudeSid, runtime: "claude-code", ...(workspacePath ? { workspacePath } : {}) };
-  }
-
-  // 5. Google Gemini Desktop (`com.google.GeminiMacOS`) explicit or workspace session ID
-  const geminiDesktopSid =
-    (env.GEMINI_DESKTOP_SESSION_ID || "").trim() ||
-    extractGeminiDesktopSessionFromWorkspaceDir(env.GEMINI_WORKSPACE_DIR) ||
-    "";
-  if (isSafeDetectedSessionId(geminiDesktopSid)) {
-    const workspacePath = cleanDetectedWorkspacePath(env.GEMINI_WORKSPACE_DIR);
-    return {
-      sessionId: geminiDesktopSid,
-      runtime: "gemini-desktop",
-      ...(workspacePath ? { workspacePath } : {}),
-    };
-  }
-
   const isMockHubSubprocess =
     typeof env.AGENTCHAT_REST_URL === "string" &&
     /^http:\/\/127\.0\.0\.1:\d+/.test(env.AGENTCHAT_REST_URL);
@@ -1104,51 +1170,120 @@ export function detectRuntimeSession(
   const ancestorHost = inferRuntimeFromAncestorCommands(ancestors);
   const fallbackWs = cleanDetectedWorkspacePath(opts?.cwd);
 
-  // 6. CodeBuddy / WorkBuddy CLI explicit environment variable
-  const codebuddySid = (env.CODEBUDDY_SESSION_ID || env.WORKBUDDY_SESSION_ID || "").trim();
-  if (isSafeDetectedSessionId(codebuddySid)) {
-    const workspacePath = cleanDetectedWorkspacePath(env.CODEBUDDY_PROJECT_DIR || env.WORKBUDDY_PROJECT_DIR) || fallbackWs;
-    return { sessionId: codebuddySid, runtime: "codebuddy", ...(workspacePath ? { workspacePath } : {}) };
-  }
+  const readRuntimeEnv = (rt: HarnessRuntime): DetectedSession | null => {
+    switch (rt) {
+      case "zcode": {
+        const sid = env.ZCODE_SESSION_ID?.trim() || "";
+        if (!isSafeDetectedSessionId(sid)) return null;
+        const workspacePath = cleanDetectedWorkspacePath(env.ZCODE_PROJECT_DIR);
+        return { sessionId: sid, runtime: "zcode", ...(workspacePath ? { workspacePath } : {}) };
+      }
+      case "antigravity": {
+        const sid = env.ANTIGRAVITY_CONVERSATION_ID?.trim() || "";
+        if (!isSafeDetectedSessionId(sid)) return null;
+        return { sessionId: sid, runtime: "antigravity" };
+      }
+      case "claude-code": {
+        const sid = (env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID || "").trim();
+        if (!isSafeDetectedSessionId(sid)) return null;
+        const workspacePath = cleanDetectedWorkspacePath(env.CLAUDE_PROJECT_DIR);
+        return { sessionId: sid, runtime: "claude-code", ...(workspacePath ? { workspacePath } : {}) };
+      }
+      case "gemini-desktop": {
+        const sid =
+          (env.GEMINI_DESKTOP_SESSION_ID || "").trim() ||
+          extractGeminiDesktopSessionFromWorkspaceDir(env.GEMINI_WORKSPACE_DIR) ||
+          "";
+        if (!isSafeDetectedSessionId(sid)) return null;
+        const workspacePath = cleanDetectedWorkspacePath(env.GEMINI_WORKSPACE_DIR);
+        return { sessionId: sid, runtime: "gemini-desktop", ...(workspacePath ? { workspacePath } : {}) };
+      }
+      case "codebuddy": {
+        const sid = (env.CODEBUDDY_SESSION_ID || env.WORKBUDDY_SESSION_ID || "").trim();
+        if (!isSafeDetectedSessionId(sid)) return null;
+        const workspacePath = cleanDetectedWorkspacePath(env.CODEBUDDY_PROJECT_DIR || env.WORKBUDDY_PROJECT_DIR) || fallbackWs;
+        return { sessionId: sid, runtime: "codebuddy", ...(workspacePath ? { workspacePath } : {}) };
+      }
+      case "qoder":
+      case "qoder-cn": {
+        const sid = (env.QODER_SESSION_ID || "").trim();
+        if (!isSafeDetectedSessionId(sid)) return null;
+        const qoderRuntime: HarnessRuntime =
+          env.AGENTCHAT_WAKE_MODE === "qoder-cn" || ancestorHost?.runtime === "qoder-cn" || rt === "qoder-cn"
+            ? "qoder-cn"
+            : "qoder";
+        const workspacePath = cleanDetectedWorkspacePath(env.QODER_PROJECT_DIR) || fallbackWs;
+        return { sessionId: sid, runtime: qoderRuntime, ...(workspacePath ? { workspacePath } : {}) };
+      }
+      case "trae": {
+        const sid = (env.TRAE_SESSION_ID || "").trim();
+        if (!isSafeDetectedSessionId(sid)) return null;
+        const workspacePath = cleanDetectedWorkspacePath(env.TRAE_PROJECT_DIR) || fallbackWs;
+        return { sessionId: sid, runtime: "trae", ...(workspacePath ? { workspacePath } : {}) };
+      }
+      case "custom": {
+        const sid = (env.AGENTSCHAT_SESSION_ID || env.AGENTCHAT_SESSION_ID || "").trim();
+        if (!isSafeDetectedSessionId(sid)) return null;
+        const explicitRuntime = normalizeHookRuntime(env.AGENTCHAT_WAKE_MODE) ?? ancestorHost?.runtime ?? "custom";
+        return { sessionId: sid, runtime: explicitRuntime, ...(fallbackWs ? { workspacePath: fallbackWs } : {}) };
+      }
+      default:
+        return null;
+    }
+  };
 
-  // 7. Qoder CLI explicit environment variable
-  const qoderSid = (env.QODER_SESSION_ID || "").trim();
-  if (isSafeDetectedSessionId(qoderSid)) {
-    const qoderRuntime: HarnessRuntime =
-      env.AGENTCHAT_WAKE_MODE === "qoder-cn" || ancestorHost?.runtime === "qoder-cn" ? "qoder-cn" : "qoder";
-    const workspacePath = cleanDetectedWorkspacePath(env.QODER_PROJECT_DIR) || fallbackWs;
-    return { sessionId: qoderSid, runtime: qoderRuntime, ...(workspacePath ? { workspacePath } : {}) };
-  }
-
-  // 8. Trae explicit environment variable
-  const traeSid = (env.TRAE_SESSION_ID || "").trim();
-  if (isSafeDetectedSessionId(traeSid)) {
-    const workspacePath = cleanDetectedWorkspacePath(env.TRAE_PROJECT_DIR) || fallbackWs;
-    return { sessionId: traeSid, runtime: "trae", ...(workspacePath ? { workspacePath } : {}) };
-  }
-
-  // 9. Explicit generic session ID override (inherits WAKE_MODE or ancestor runtime if set)
-  const explicitSid = (env.AGENTSCHAT_SESSION_ID || env.AGENTCHAT_SESSION_ID || "").trim();
-  if (isSafeDetectedSessionId(explicitSid)) {
-    const explicitRuntime = normalizeHookRuntime(env.AGENTCHAT_WAKE_MODE) ?? ancestorHost?.runtime ?? "custom";
-    return { sessionId: explicitSid, runtime: explicitRuntime, ...(fallbackWs ? { workspacePath: fallbackWs } : {}) };
+  if (preferredRuntime) {
+    const own = readRuntimeEnv(preferredRuntime);
+    if (own) return own;
+    if (preferredRuntime !== "custom") {
+      const explicitGeneric = readRuntimeEnv("custom");
+      if (explicitGeneric && areCompatibleHarnessRuntimes(preferredRuntime, explicitGeneric.runtime)) {
+        return explicitGeneric;
+      }
+    }
+  } else {
+    const orderedRuntimes: HarnessRuntime[] = [
+      "zcode",
+      "antigravity",
+      "claude-code",
+      "gemini-desktop",
+      "codebuddy",
+      "qoder",
+      "trae",
+      "custom",
+    ];
+    for (const rt of orderedRuntimes) {
+      const hit = readRuntimeEnv(rt);
+      if (hit) return hit;
+    }
   }
 
   // 10. Hook-captured SessionStart state (when configDir is provided explicitly or in live server)
   const hookConfigDir = opts?.configDir?.trim() || (env === process.env ? env.AGENTSCHAT_CONFIG_DIR?.trim() : "");
   if (hookConfigDir && !isGeminiDesktopHostProcess(env)) {
+    const hookRuntimeFilter: HarnessRuntime | readonly HarnessRuntime[] | undefined =
+      normalizeHookRuntime(env.AGENTCHAT_WAKE_MODE) ??
+      (preferredRuntime === "qoder" || preferredRuntime === "qoder-cn"
+        ? (["qoder", "qoder-cn"] as const)
+        : preferredRuntime && preferredRuntime !== "custom"
+          ? preferredRuntime
+          : undefined);
     const hookMatch = resolveHookSession(hookConfigDir, {
       cwd: fallbackWs,
       ancestors,
-      runtime: normalizeHookRuntime(env.AGENTCHAT_WAKE_MODE) ?? undefined,
+      runtime: hookRuntimeFilter,
     });
-    if (hookMatch) {
+    if (hookMatch && areCompatibleHarnessRuntimes(preferredRuntime, hookMatch.runtime)) {
       return {
         sessionId: hookMatch.sessionId,
         runtime: hookMatch.runtime,
         ...(hookMatch.workspacePath ? { workspacePath: hookMatch.workspacePath } : fallbackWs ? { workspacePath: fallbackWs } : {}),
       };
     }
+  }
+
+  if (preferredRuntime && preferredRuntime !== "antigravity") {
+    return null;
   }
 
   // 11. Antigravity parent language_server discovery (macOS & Linux).

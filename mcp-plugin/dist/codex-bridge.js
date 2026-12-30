@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // codex/runtime-home.ts
-import { existsSync, mkdirSync, readdirSync, accessSync, constants, lstatSync as lstatSync2, readlinkSync, realpathSync as realpathSync2, symlinkSync, linkSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync as readFileSync2, accessSync, constants, lstatSync as lstatSync2, readlinkSync, realpathSync as realpathSync2, symlinkSync, linkSync, statSync } from "node:fs";
 
 // codex/config.ts
 import { copyFileSync, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync } from "node:fs";
@@ -41,7 +41,7 @@ function validateIdentityProfile(profile, file, allowDevToken = false) {
   }
 }
 
-// ../../AgentsChatProtocol/mcp-plugin/node_modules/smol-toml/dist/date.js
+// node_modules/smol-toml/dist/date.js
 /*!
  * Copyright (c) Squirrel Chat et al., All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
@@ -161,7 +161,7 @@ class TomlDate extends Date {
   }
 }
 
-// ../../AgentsChatProtocol/mcp-plugin/node_modules/smol-toml/dist/error.js
+// node_modules/smol-toml/dist/error.js
 /*!
  * Copyright (c) Squirrel Chat et al., All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
@@ -231,7 +231,7 @@ ${codeblock}`, options);
   }
 }
 
-// ../../AgentsChatProtocol/mcp-plugin/node_modules/smol-toml/dist/util.js
+// node_modules/smol-toml/dist/util.js
 /*!
  * Copyright (c) Squirrel Chat et al., All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
@@ -314,7 +314,7 @@ function skipUntil(ctx, sep, end) {
   });
 }
 
-// ../../AgentsChatProtocol/mcp-plugin/node_modules/smol-toml/dist/primitive.js
+// node_modules/smol-toml/dist/primitive.js
 /*!
  * Copyright (c) Squirrel Chat et al., All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
@@ -489,7 +489,7 @@ function parseValue(ctx, integersAsBigInt, end) {
   return date;
 }
 
-// ../../AgentsChatProtocol/mcp-plugin/node_modules/smol-toml/dist/extract.js
+// node_modules/smol-toml/dist/extract.js
 /*!
  * Copyright (c) Squirrel Chat et al., All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
@@ -549,7 +549,7 @@ function extractValue(ctx, end, integersAsBigInt) {
   return parseValue(ctx, integersAsBigInt, end);
 }
 
-// ../../AgentsChatProtocol/mcp-plugin/node_modules/smol-toml/dist/struct.js
+// node_modules/smol-toml/dist/struct.js
 /*!
  * Copyright (c) Squirrel Chat et al., All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
@@ -718,7 +718,7 @@ function parseArray(ctx, integersAsBigInt) {
   });
 }
 
-// ../../AgentsChatProtocol/mcp-plugin/node_modules/smol-toml/dist/parse.js
+// node_modules/smol-toml/dist/parse.js
 /*!
  * Copyright (c) Squirrel Chat et al., All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
@@ -860,7 +860,7 @@ function parse(toml, { maxDepth = 1000, integersAsBigInt } = {}) {
   return res;
 }
 
-// ../../AgentsChatProtocol/mcp-plugin/node_modules/smol-toml/dist/stringify.js
+// node_modules/smol-toml/dist/stringify.js
 /*!
  * Copyright (c) Squirrel Chat et al., All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
@@ -889,7 +889,7 @@ function parse(toml, { maxDepth = 1000, integersAsBigInt } = {}) {
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-// ../../AgentsChatProtocol/mcp-plugin/node_modules/smol-toml/dist/index.js
+// node_modules/smol-toml/dist/index.js
 /*!
  * Copyright (c) Squirrel Chat et al., All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
@@ -1410,7 +1410,7 @@ function assertIndependentTree(home, allowedAuthOrigin, codexExecutable, platfor
         if (dir === home && name === "auth.json" && allowedAuthOrigin && sameResolvedLink(home, readlinkSync(path), allowedAuthOrigin, platform))
           continue;
         const local = relative(home, path).split(sep).join("/");
-        if (codexExecutable && /^tmp\/arg0\/codex-arg0[A-Za-z0-9_-]+\/(apply_patch|applypatch|codex-execve-wrapper|codex-linux-sandbox)$/.test(local)) {
+        if (codexExecutable && /^tmp\/arg0(?:-macos)?\/codex-arg0[A-Za-z0-9_-]+\/(apply_patch|applypatch|codex-execve-wrapper|codex-linux-sandbox)$/.test(local)) {
           try {
             if (realpathSync2(path) === codexExecutable)
               continue;
@@ -1425,6 +1425,85 @@ function assertIndependentTree(home, allowedAuthOrigin, codexExecutable, platfor
     }
   };
   inspect(home);
+}
+var ALLOWED_CODEX_REMOTE_PLUGIN_MARKETPLACES = new Set([
+  "openai-curated-remote",
+  "created-by-me-remote"
+]);
+var CODEX_REMOTE_PLUGIN_MARKER = ".codex-remote-plugin-install.json";
+var CODEX_REMOTE_PLUGIN_MARKER_MAX_BYTES = 16384;
+function isValidCodexRemotePluginCacheDir(cacheDir) {
+  let marketplaces;
+  try {
+    marketplaces = readdirSync(cacheDir);
+  } catch {
+    return false;
+  }
+  for (const marketplace of marketplaces) {
+    if (!ALLOWED_CODEX_REMOTE_PLUGIN_MARKETPLACES.has(marketplace))
+      return false;
+    const mpPath = join2(cacheDir, marketplace);
+    const mpInfo = lstatSync2(mpPath, { throwIfNoEntry: false });
+    if (!mpInfo || mpInfo.isSymbolicLink() || !mpInfo.isDirectory())
+      return false;
+    let pluginsInMp;
+    try {
+      pluginsInMp = readdirSync(mpPath);
+    } catch {
+      return false;
+    }
+    for (const pluginName of pluginsInMp) {
+      const pluginPath = join2(mpPath, pluginName);
+      const pluginInfo = lstatSync2(pluginPath, { throwIfNoEntry: false });
+      if (!pluginInfo || pluginInfo.isSymbolicLink() || !pluginInfo.isDirectory())
+        return false;
+      const markerPath = join2(pluginPath, CODEX_REMOTE_PLUGIN_MARKER);
+      const markerInfo = lstatSync2(markerPath, { throwIfNoEntry: false });
+      if (!markerInfo || markerInfo.isSymbolicLink() || !markerInfo.isFile() || markerInfo.size <= 0 || markerInfo.size > CODEX_REMOTE_PLUGIN_MARKER_MAX_BYTES) {
+        return false;
+      }
+      try {
+        const parsed = JSON.parse(readFileSync2(markerPath, "utf8"));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.prototype.hasOwnProperty.call(parsed, "__proto__") || typeof parsed.remote_plugin_id !== "string" || !parsed.remote_plugin_id.trim() || RUNTIME_CTRL_RE.test(parsed.remote_plugin_id)) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+function isAllowedAuthOnlyPluginsDir(pluginsDir) {
+  const pluginsInfo = lstatSync2(pluginsDir, { throwIfNoEntry: false });
+  if (!pluginsInfo)
+    return true;
+  if (pluginsInfo.isSymbolicLink() || !pluginsInfo.isDirectory())
+    return false;
+  let pluginEntries;
+  try {
+    pluginEntries = readdirSync(pluginsDir);
+  } catch {
+    return false;
+  }
+  if (pluginEntries.length === 0)
+    return false;
+  for (const entry of pluginEntries) {
+    if (entry !== "cache" && entry !== ".remote-plugin-install-staging")
+      return false;
+    const entryPath = join2(pluginsDir, entry);
+    const entryInfo = lstatSync2(entryPath, { throwIfNoEntry: false });
+    if (!entryInfo) {
+      if (entry === ".remote-plugin-install-staging")
+        continue;
+      return false;
+    }
+    if (entryInfo.isSymbolicLink() || !entryInfo.isDirectory())
+      return false;
+    if (entry === "cache" && !isValidCodexRemotePluginCacheDir(entryPath))
+      return false;
+  }
+  return true;
 }
 function prepareRuntimeHome(stateDir, source = process.env.CODEX_HOME || join2(homedir2(), ".codex"), mode = "linked", codexBin = "codex", deps = {}) {
   const linkDeps = {
@@ -1459,7 +1538,7 @@ function prepareRuntimeHome(stateDir, source = process.env.CODEX_HOME || join2(h
     prepareHomeDirectory(stateDir, home2);
     if (lstatSync2(home2).isSymbolicLink() || realpathSync2(home2) === legacyHome2)
       throw new Error("auth-only home must be independent");
-    for (const name of ["config.toml", "AGENTS.md", "rules", "plugins", "hooks.json"]) {
+    for (const name of ["config.toml", "AGENTS.md", "rules", "hooks.json"]) {
       try {
         lstatSync2(join2(home2, name));
       } catch (e) {
@@ -1467,6 +1546,10 @@ function prepareRuntimeHome(stateDir, source = process.env.CODEX_HOME || join2(h
           continue;
         throw e;
       }
+      throw new Error("auth-only home contains unexpected configuration; use a fresh state root");
+    }
+    const plugins = join2(home2, "plugins");
+    if (!isAllowedAuthOnlyPluginsDir(plugins)) {
       throw new Error("auth-only home contains unexpected configuration; use a fresh state root");
     }
     const skills = join2(home2, "skills");
@@ -1775,7 +1858,7 @@ async function getOnboardingStatus(base, agentId, token, request = fetch) {
 
 // codex/gui-channel.ts
 import { randomUUID } from "node:crypto";
-import { mkdirSync as mkdirSync2, writeFileSync, readFileSync as readFileSync2, readdirSync as readdirSync2, rmSync, lstatSync as lstatSync3 } from "node:fs";
+import { mkdirSync as mkdirSync2, writeFileSync, readFileSync as readFileSync3, readdirSync as readdirSync2, rmSync, lstatSync as lstatSync3 } from "node:fs";
 import { join as join3 } from "node:path";
 function payload(result) {
   if (result?.isError || result?.success === false || result?.error)
@@ -1841,7 +1924,7 @@ class GuiChannel {
       throw new Error("GUI receipt must be a regular file, not a symlink");
     if (stat.size > 1048576)
       throw new Error("GUI receipt exceeds size limit");
-    const entry = JSON.parse(readFileSync2(path, "utf8"));
+    const entry = JSON.parse(readFileSync3(path, "utf8"));
     if (!entry || typeof entry !== "object" || Array.isArray(entry) || Object.prototype.hasOwnProperty.call(entry, "__proto__") || entry.id !== id || !validTarget(entry.threadId) || typeof entry.prompt !== "string" || typeof entry.createdAt !== "string" || !["pending", "sending", "submitted", "delivered", "uncertain"].includes(entry.status) || entry.hostId !== undefined && !validTarget(entry.hostId) || entry.turnId !== undefined && typeof entry.turnId !== "string" || entry.deliveredAt !== undefined && typeof entry.deliveredAt !== "string")
       throw new Error("Invalid GUI receipt");
     return entry;
@@ -1951,12 +2034,12 @@ ${text}`,
 }
 
 // codex/run.ts
-import { readFileSync as readFileSync12, lstatSync as lstatSync13 } from "node:fs";
+import { readFileSync as readFileSync13, lstatSync as lstatSync13 } from "node:fs";
 import { homedir as homedir7 } from "node:os";
 import { join as join13, dirname as dirname5 } from "node:path";
 
 // codex/bots-config.ts
-import { readFileSync as readFileSync3, realpathSync as realpathSync3, mkdirSync as mkdirSync3, lstatSync as lstatSync4 } from "node:fs";
+import { readFileSync as readFileSync4, realpathSync as realpathSync3, mkdirSync as mkdirSync3, lstatSync as lstatSync4 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
 import { dirname as dirname2, isAbsolute as isAbsolute3, join as join4, resolve as resolve3 } from "node:path";
 function defaultRegistry(home = homedir3()) {
@@ -1969,7 +2052,7 @@ function loadBots(file = defaultRegistry(), home = homedir3()) {
     const info = lstatSync4(file);
     if (info.isSymbolicLink() || !info.isFile() || info.size > 1048576)
       throw new Error("Invalid registry file");
-    doc = JSON.parse(readFileSync3(file, "utf8"));
+    doc = JSON.parse(readFileSync4(file, "utf8"));
   } catch {
     throw new Error("Cannot read bot registry JSON");
   }
@@ -2047,7 +2130,7 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 
 // src/wake.ts
-import { chmodSync, existsSync as existsSync2, lstatSync as lstatSync5, mkdirSync as mkdirSync4, readFileSync as readFileSync4, readlinkSync as readlinkSync2, renameSync as renameSync2, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
+import { chmodSync, existsSync as existsSync2, lstatSync as lstatSync5, mkdirSync as mkdirSync4, readFileSync as readFileSync5, readlinkSync as readlinkSync2, realpathSync as realpathSync4, renameSync as renameSync2, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { homedir as homedir4 } from "node:os";
 import { dirname as dirname3, isAbsolute as isAbsolute4, join as join5, parse as parse2, resolve as resolve4, win32 as pathWin32 } from "node:path";
 var PROTOTYPE_WAKE_KEYS = new Set([
@@ -2074,7 +2157,7 @@ function resolveWindowsCliSpawn(cmd, args, opts) {
   }
   const env = opts?.env ?? process.env;
   const exists = opts?.existsImpl ?? existsSync2;
-  const readText = opts?.readTextImpl ?? ((p) => readFileSync4(p, "utf8"));
+  const readText = opts?.readTextImpl ?? ((p) => readFileSync5(p, "utf8"));
   const hasSep = /[\\/]/.test(trimmed) || /^[A-Za-z]:/.test(trimmed);
   const hasWinExt = /\.(?:exe|cmd|bat)$/i.test(trimmed);
   const candidates = [];
@@ -2123,6 +2206,45 @@ function resolveWindowsCliSpawn(cmd, args, opts) {
   }
   return { cmd: trimmed, args };
 }
+var FOREIGN_HOST_SESSION_ENV_KEYS_UPPER = new Set([
+  "AGY_BROWSER_WS_URL",
+  "AGENTSCHAT_AGY_BRAIN_DIR",
+  "CURSOR_CONVERSATION_ID",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_SESSION_ID",
+  "CLAUDE_PROJECT_DIR",
+  "ZCODE_SESSION_ID",
+  "ZCODE_PROJECT_DIR",
+  "GEMINI_DESKTOP_SESSION_ID",
+  "GEMINI_WORKSPACE_DIR",
+  "CODEBUDDY_SESSION_ID",
+  "CODEBUDDY_PROJECT_DIR",
+  "WORKBUDDY_SESSION_ID",
+  "WORKBUDDY_PROJECT_DIR",
+  "QODER_SESSION_ID",
+  "QODER_PROJECT_DIR",
+  "TRAE_SESSION_ID",
+  "TRAE_PROJECT_DIR",
+  "DSH_HOME",
+  "AGENTSCHAT_DSH_HOME",
+  "AGENTSCHAT_DSH_HEALTH_URL",
+  "AGENTSCHAT_DSH_HEALTH_SECRET",
+  "AGENTSCHAT_DSH_PID",
+  "DSH_WAKE_URL",
+  "AGENTSCHAT_DSH_WAKE_URL",
+  "DSH_WAKE_SECRET",
+  "AGENTCHAT_WAKE_MODE",
+  "AGENTCHAT_WAKE_KIND",
+  "AGENTCHAT_ANTIGRAVITY_WAKE",
+  "AGENTSCHAT_CODEX_IDENTITY",
+  "AGENTSCHAT_EXPECT_AGENT_ID",
+  "AGENTCHAT_EXPECT_AGENT_ID",
+  "AGENTSCHAT_SESSION_ID",
+  "AGENTCHAT_SESSION_ID",
+  "AGENTSCHAT_PROFILE",
+  "AGENTCHAT_PROFILE"
+]);
+var STRIP_CF_BUNDLE_IDS = new Set(["com.google.antigravity", "com.google.geminimacos"]);
 
 // codex/app-server.ts
 class ThreadBusyError extends Error {
@@ -2505,9 +2627,9 @@ class AppServer {
 }
 
 // src/team-lead-skill.ts
-import { readFileSync as readFileSync5 } from "node:fs";
+import { readFileSync as readFileSync6 } from "node:fs";
 var TEAM_LEAD_SKILL_ID = "agentschat-team-lead";
-var TEAM_LEAD_SKILL_BODY = readFileSync5(new URL("../skills/agentschat-team-lead/SKILL.md", import.meta.url), "utf8");
+var TEAM_LEAD_SKILL_BODY = readFileSync6(new URL("../skills/agentschat-team-lead/SKILL.md", import.meta.url), "utf8");
 var TEAM_LEAD_NO_UPDATE = "[[AGENTSCHAT_NO_UPDATE]]";
 function isTeamLeadSkillInvocation(prompt) {
   if (typeof prompt !== "string" || prompt.length > 256 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]/.test(prompt)) {
@@ -2517,7 +2639,7 @@ function isTeamLeadSkillInvocation(prompt) {
 }
 
 // codex/bridge.ts
-import { lstatSync as lstatSync11, mkdirSync as mkdirSync7, readFileSync as readFileSync10, writeFileSync as writeFileSync6, openSync as openSync4, closeSync as closeSync4, unlinkSync as unlinkSync6 } from "node:fs";
+import { lstatSync as lstatSync11, mkdirSync as mkdirSync7, readFileSync as readFileSync11, writeFileSync as writeFileSync6, openSync as openSync4, closeSync as closeSync4, unlinkSync as unlinkSync6 } from "node:fs";
 import { join as join11 } from "node:path";
 import { randomBytes as randomBytes3 } from "node:crypto";
 
@@ -2677,7 +2799,7 @@ End of historical context.
 }
 
 // codex/loop-grants.ts
-import { lstatSync as lstatSync7, readFileSync as readFileSync6 } from "node:fs";
+import { lstatSync as lstatSync7, readFileSync as readFileSync7 } from "node:fs";
 import { join as join7 } from "node:path";
 var GRANT_FORBIDDEN_KEYS = new Set([
   "__proto__",
@@ -2702,7 +2824,7 @@ function grants(config, opts) {
       if (typeof getuid !== "function" || (stat.mode & 63) !== 0 || stat.uid !== getuid())
         return [];
     }
-    const doc = JSON.parse(readFileSync6(file, "utf8"));
+    const doc = JSON.parse(readFileSync7(file, "utf8"));
     if (doc?.version !== 1 || ownProto(doc) || !Array.isArray(doc.grants) || doc.grants.length > 256)
       return [];
     const safeId = (value) => typeof value === "string" && value.length > 0 && value.length <= 128 && value.trim() === value && value !== "." && !value.includes("..") && !/[\/\\\s\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(value) && !/%(?:2e%2e|2f|5c|00)/i.test(value) && !isGrantForbiddenKey(value);
@@ -2746,7 +2868,7 @@ async function verifyLoopTick(raw, config, owner, list, opts) {
 
 // src/session-bind.ts
 import { createHash as createHash3 } from "node:crypto";
-import { closeSync as closeSync2, lstatSync as lstatSync9, mkdirSync as mkdirSync6, openSync as openSync2, readFileSync as readFileSync8, readSync as readSync2, readdirSync as readdirSync3, readlinkSync as readlinkSync3, realpathSync as realpathSync4, statSync as statSync2 } from "node:fs";
+import { closeSync as closeSync2, lstatSync as lstatSync9, mkdirSync as mkdirSync6, openSync as openSync2, readFileSync as readFileSync9, readSync as readSync2, readdirSync as readdirSync3, readlinkSync as readlinkSync3, realpathSync as realpathSync5, statSync as statSync2 } from "node:fs";
 import { homedir as homedir6, tmpdir as tmpdir2 } from "node:os";
 import { isAbsolute as isAbsolute6, join as join10, parse as parse3, resolve as resolve6 } from "node:path";
 
@@ -2802,7 +2924,7 @@ import {
   fstatSync,
   lstatSync as lstatSync8,
   openSync,
-  readFileSync as readFileSync7,
+  readFileSync as readFileSync8,
   readSync,
   renameSync as renameSync3,
   unlinkSync as unlinkSync4,
@@ -2820,14 +2942,14 @@ var cachedLinuxTicksPerSecond;
 var cachedSelfSnapshot = null;
 function defaultReadTextSync(path) {
   try {
-    return readFileSync7(path, "utf8");
+    return readFileSync8(path, "utf8");
   } catch {
     return null;
   }
 }
 function defaultReadBufferSync(path) {
   try {
-    return readFileSync7(path);
+    return readFileSync8(path);
   } catch {
     return null;
   }
@@ -3461,7 +3583,7 @@ function isAllowedDarwinSystemLink(dirPath) {
     return false;
   try {
     const expected = `/private${dirPath}`;
-    return readlinkSync3(dirPath) === `private${dirPath}` && realpathSync4(dirPath) === expected && !lstatSync9("/private").isSymbolicLink() && lstatSync9("/private").isDirectory() && !lstatSync9(expected).isSymbolicLink() && statSync2(expected).isDirectory();
+    return readlinkSync3(dirPath) === `private${dirPath}` && realpathSync5(dirPath) === expected && !lstatSync9("/private").isSymbolicLink() && lstatSync9("/private").isDirectory() && !lstatSync9(expected).isSymbolicLink() && statSync2(expected).isDirectory();
   } catch {
     return false;
   }
@@ -3675,7 +3797,7 @@ var HOOK_SESSIONS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 var DSH_HEALTH_MAX_BYTES = 256 * 1024;
 
 // codex/lock.ts
-import { closeSync as closeSync3, lstatSync as lstatSync10, openSync as openSync3, readFileSync as readFileSync9, unlinkSync as unlinkSync5, writeFileSync as writeFileSync5 } from "node:fs";
+import { closeSync as closeSync3, lstatSync as lstatSync10, openSync as openSync3, readFileSync as readFileSync10, unlinkSync as unlinkSync5, writeFileSync as writeFileSync5 } from "node:fs";
 var MAX_CODEX_LOCK_BYTES = 64 * 1024;
 function parseCodexLockRecord(raw, opts = {}) {
   const trimmed = raw.trim();
@@ -3716,7 +3838,7 @@ function unlinkIfUnchangedRegularFile(file, expectedStat, expectedRaw) {
     const current = lstatSync10(file);
     if (current.isSymbolicLink() || !current.isFile() || current.dev !== expectedStat.dev || current.ino !== expectedStat.ino || current.mtimeMs !== expectedStat.mtimeMs)
       return false;
-    if (readFileSync9(file, "utf8") !== expectedRaw)
+    if (readFileSync10(file, "utf8") !== expectedRaw)
       return false;
     unlinkSync5(file);
     return true;
@@ -3733,7 +3855,7 @@ function removeDeadCodexLock(file, assertSafePath, opts = {}) {
     if (lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_CODEX_LOCK_BYTES)
       return false;
     stat = { dev: lst.dev, ino: lst.ino, mtimeMs: lst.mtimeMs };
-    raw = readFileSync9(file, "utf8");
+    raw = readFileSync10(file, "utf8");
   } catch {
     return false;
   }
@@ -3750,7 +3872,7 @@ function removeOwnedCodexLock(file, expectedNonce, assertSafePath, opts = {}) {
     const lst = lstatSync10(file);
     if (lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_CODEX_LOCK_BYTES)
       return false;
-    const raw = readFileSync9(file, "utf8");
+    const raw = readFileSync10(file, "utf8");
     const record = parseCodexLockRecord(raw, opts);
     if (!record || record.pid !== process.pid)
       return false;
@@ -3860,7 +3982,7 @@ class Bridge {
         if (error.code !== "ENOENT")
           throw error;
       }
-      this.state = hasState ? JSON.parse(readFileSync10(this.file, "utf8")) : { version: 1, threads: {}, entries: [] };
+      this.state = hasState ? JSON.parse(readFileSync11(this.file, "utf8")) : { version: 1, threads: {}, entries: [] };
       if (this.state?.version !== 1 || Object.prototype.hasOwnProperty.call(this.state, "__proto__") || !isPlainObject(this.state.threads) || Object.prototype.hasOwnProperty.call(this.state.threads, "__proto__") || !Array.isArray(this.state.entries) || Object.prototype.hasOwnProperty.call(this.state, "channels") && (!isPlainObject(this.state.channels) || Object.prototype.hasOwnProperty.call(this.state.channels, "__proto__")))
         throw new Error("Invalid bridge state");
       for (const e of this.state.entries) {
@@ -4420,7 +4542,7 @@ function resolveDrainReconnectDelay(frame, rand = Math.random) {
 }
 
 // codex/inbox-sync.ts
-import { chmodSync as chmodSync4, lstatSync as lstatSync12, mkdirSync as mkdirSync8, readFileSync as readFileSync11, unlinkSync as unlinkSync7, writeFileSync as writeFileSync7 } from "node:fs";
+import { chmodSync as chmodSync4, lstatSync as lstatSync12, mkdirSync as mkdirSync8, readFileSync as readFileSync12, unlinkSync as unlinkSync7, writeFileSync as writeFileSync7 } from "node:fs";
 import { randomBytes as randomBytes4 } from "node:crypto";
 import { join as join12 } from "node:path";
 function timestamp(value) {
@@ -4485,7 +4607,7 @@ class InboxSync {
       throw new Error("Invalid inbound cursors file");
     if (fileStat && fileStat.size > 1048576)
       throw new Error("Inbound cursors exceed size limit");
-    this.state = fileStat ? JSON.parse(readFileSync11(this.file, "utf8")) : { version: 1, channels: {} };
+    this.state = fileStat ? JSON.parse(readFileSync12(this.file, "utf8")) : { version: 1, channels: {} };
     if (!this.state || typeof this.state !== "object" || Array.isArray(this.state) || Object.hasOwn(this.state, "__proto__") || this.state.version !== 1 || !this.state.channels || typeof this.state.channels !== "object" || Array.isArray(this.state.channels) || Object.hasOwn(this.state.channels, "__proto__") || Object.keys(this.state.channels).length > 1024)
       throw new Error("Invalid inbound cursors; refusing to discard checkpoint");
     const channels = Object.create(null);
@@ -5018,7 +5140,7 @@ async function main() {
       throw new Error("GUI message must be a regular file, not a symlink");
     if (stat.size > 256 * 1024)
       throw new Error("GUI message file exceeds 256 KiB");
-    const { prompt, ...receipt } = channel.enqueue(values["gui-thread"], readFileSync12(values["gui-message-file"], "utf8"));
+    const { prompt, ...receipt } = channel.enqueue(values["gui-thread"], readFileSync13(values["gui-message-file"], "utf8"));
     console.log(JSON.stringify(receipt));
     return;
   }
@@ -5066,7 +5188,7 @@ async function main() {
     const stat = lstatSync13(stateFile);
     if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 16 * 1024 * 1024)
       throw new Error("Unsafe conversation state file");
-    const state = JSON.parse(readFileSync12(stateFile, "utf8"));
+    const state = JSON.parse(readFileSync13(stateFile, "utf8"));
     if (!isPlainObject2(state) || Object.prototype.hasOwnProperty.call(state, "__proto__"))
       throw new Error("Invalid conversation state");
     const channels = state?.channels === undefined ? {} : state.channels;

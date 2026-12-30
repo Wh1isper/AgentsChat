@@ -265,7 +265,10 @@ Select `--codex-home-mode MODE` or `codex_home_mode` in project/bot settings:
   `codex-home-auth-only`. It never imports home configuration,
   plugins, skills, rules or hooks, and refuses preexisting extras there. It does not
   read legacy desktop conversation storage. Codex's own bundled `skills/.system`
-  directory is allowed on restart; custom skills remain refused. Source login must be file-backed;
+  directory and remote plugin sync cache (`plugins/.remote-plugin-install-staging`,
+  `plugins/cache/{openai-curated-remote,created-by-me-remote}/*` carrying
+  `.codex-remote-plugin-install.json`) are allowed on restart; custom skills and
+  local/third-party plugins remain refused. Source login must be file-backed;
   keychain-only login requires an independently authorized login flow instead
 
 The CLI cannot obtain permission for you. Never choose `auth-only` just because a
@@ -274,7 +277,7 @@ ongoing use with the operator first. A link uses the source login directly; futu
 refresh can require writes to that login, which a read-only source may reject.
 Independent modes reject symlinks in state/configuration, including nested session,
 installation-ID, database and lock paths. The narrow exception is Codex's four
-`tmp/arg0/codex-arg0*/` executable aliases, only when they resolve to the exact
+`tmp/arg0/codex-arg0*/` (and macOS `tmp/arg0-macos/codex-arg0*/`) executable aliases, only when they resolve to the exact
 selected Codex executable; this permits restart after an interrupted backend.
 For npm/shell launchers, set `--codex-bin` to the installed **native Codex binary**:
 a wrapper path may differ from the alias target and then fails closed after a crash.

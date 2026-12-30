@@ -4,10 +4,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  areCompatibleHarnessRuntimes,
   bindHookSessionFromPayload,
   detectRuntimeSession,
   getHookSessionById,
   inferRuntimeFromAncestorCommands,
+  inferRuntimeFromMcpClientName,
   loadSessionBinds,
   normalizeHookRuntime,
   parseHookSessionPayload,
@@ -16,6 +18,8 @@ import {
 import {
   fireCliResumeWake,
   fireCommandWake,
+  resolveZcodeProviderEnv,
+  scrubInheritedHostSessionEnv,
 } from "../src/wake.ts";
 
 const SERVER_ENTRY = resolve(import.meta.dir, "../src/server.ts");
@@ -183,6 +187,177 @@ describe("universal / WorkBuddy / Qoder / Trae unit tests", () => {
       expect(payload.prompt).toContain("[AgentsChat]");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("inferRuntimeFromMcpClientName distinguishes explicit harnesses, Qoder CN siblings, and generic clients", () => {
+    expect(inferRuntimeFromMcpClientName("claude-code")).toBe("claude-code");
+    expect(inferRuntimeFromMcpClientName("claude-ai")).toBe("claude-code");
+    expect(inferRuntimeFromMcpClientName("antigravity")).toBe("antigravity");
+    expect(inferRuntimeFromMcpClientName("gemini-desktop-2.0")).toBe("gemini-desktop");
+    expect(inferRuntimeFromMcpClientName("zcode")).toBe("zcode");
+    expect(inferRuntimeFromMcpClientName("qoder-cn-cli")).toBe("qoder-cn");
+    expect(inferRuntimeFromMcpClientName("qoder")).toBe("qoder");
+    expect(areCompatibleHarnessRuntimes("qoder", "qoder-cn")).toBe(true);
+    expect(areCompatibleHarnessRuntimes("claude-code", "antigravity")).toBe(false);
+    expect(inferRuntimeFromMcpClientName("codex-mcp-client")).toBe("custom");
+    expect(inferRuntimeFromMcpClientName("grok")).toBe("custom");
+    expect(inferRuntimeFromMcpClientName("muse")).toBe("custom");
+    expect(inferRuntimeFromMcpClientName("openclaw")).toBe("custom");
+    expect(inferRuntimeFromMcpClientName("dsh")).toBe("dsh");
+    expect(inferRuntimeFromMcpClientName("test-client")).toBeNull();
+    expect(inferRuntimeFromMcpClientName(undefined)).toBeNull();
+
+    // Simultaneous ANTIGRAVITY_CONVERSATION_ID + CLAUDE_CODE_SESSION_ID selects Claude's own session
+    expect(
+      detectRuntimeSession(
+        {
+          ANTIGRAVITY_CONVERSATION_ID: "ba32c38a-052c-4291-86dd-373a68ea85a3",
+          CLAUDE_CODE_SESSION_ID: "cc-own-session-1",
+          AGENTSCHAT_DSH_HOME: "/tmp/inherited-dsh",
+        },
+        null,
+        { preferredRuntime: "claude-code" },
+      ),
+    ).toEqual({ sessionId: "cc-own-session-1", runtime: "claude-code" });
+    // Qoder CN with QODER_SESSION_ID + AGENTCHAT_WAKE_MODE=qoder-cn stays compatible with clientInfo "qoder"
+    expect(
+      detectRuntimeSession(
+        {
+          ANTIGRAVITY_CONVERSATION_ID: "ba32c38a-052c-4291-86dd-373a68ea85a3",
+          QODER_SESSION_ID: "qoder-cn-sess-1",
+          AGENTCHAT_WAKE_MODE: "qoder-cn",
+        },
+        null,
+        { preferredRuntime: "qoder" },
+      ),
+    ).toEqual({ sessionId: "qoder-cn-sess-1", runtime: "qoder-cn" });
+  });
+
+  test("scrubInheritedHostSessionEnv strips foreign IDE/DSH/override env vars and resolveZcodeProviderEnv injects ZCode.app builtin config", async () => {
+    const scrubbed = scrubInheritedHostSessionEnv({
+      PATH: "/usr/bin",
+      HOME: "/tmp/h",
+      ANTIGRAVITY_CONVERSATION_ID: "ba32c38a-052c-4291-86dd-373a68ea85a3",
+      ANTIGRAVITY_CSRF_TOKEN: "csrf-123",
+      antigravity_trajectory_id: "mixed-case-win",
+      __CFBundleIdentifier: "com.google.antigravity",
+      AGENTSCHAT_DSH_HOME: "/tmp/dsh",
+      AGENTSCHAT_CODEX_IDENTITY: "{\"agentId\":\"stolen\"}",
+      AGENTSCHAT_EXPECT_AGENT_ID: "stolen-id",
+      AGENTCHAT_WAKE_MODE: "zcode",
+      CURSOR_CONVERSATION_ID: "cur-1",
+      CLAUDE_CODE_SESSION_ID: "cc-1",
+      CLAUDE_PROJECT_DIR: "/tmp/other-proj",
+      ZCODE_SESSION_ID: "sess_z1",
+      AGENTSCHAT_SESSION_ID: "old-sid",
+      AGENTSCHAT_PROFILE: "OldProf",
+      ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "/custom/builtin.json",
+    });
+    expect(scrubbed.PATH).toBe("/usr/bin");
+    expect(scrubbed.HOME).toBe("/tmp/h");
+    expect(scrubbed.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE).toBe("/custom/builtin.json");
+    for (const k of [
+      "ANTIGRAVITY_CONVERSATION_ID",
+      "ANTIGRAVITY_CSRF_TOKEN",
+      "antigravity_trajectory_id",
+      "__CFBundleIdentifier",
+      "AGENTSCHAT_DSH_HOME",
+      "AGENTSCHAT_CODEX_IDENTITY",
+      "AGENTSCHAT_EXPECT_AGENT_ID",
+      "AGENTCHAT_WAKE_MODE",
+      "CURSOR_CONVERSATION_ID",
+      "CLAUDE_CODE_SESSION_ID",
+      "CLAUDE_PROJECT_DIR",
+      "ZCODE_SESSION_ID",
+      "AGENTSCHAT_SESSION_ID",
+      "AGENTSCHAT_PROFILE",
+    ]) {
+      expect(scrubbed[k]).toBeUndefined();
+    }
+
+    // ZCode.app 0.17+ bundle layout automatically supplies both builtin and personal config paths
+    const zcodeBundleScript = "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs";
+    const expectedBuiltin = "/Applications/ZCode.app/Contents/Resources/config/provider/zcode-builtin.json";
+    expect(
+      resolveZcodeProviderEnv(zcodeBundleScript, {}, {
+        existsImpl: (p) => p === expectedBuiltin,
+        homeDir: "/Users/alice",
+      }),
+    ).toEqual({
+      ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: expectedBuiltin,
+      ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: "/Users/alice/.zcode/v2/provider_config.json",
+    });
+    // Preserves explicit operator overrides and pairs single builtin override even for non-JS binary
+    expect(
+      resolveZcodeProviderEnv("/usr/local/bin/zcode", { ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "/override/builtin.json" }, {
+        existsImpl: () => false,
+        homeDir: "/Users/alice",
+      }),
+    ).toEqual({
+      ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "/override/builtin.json",
+      ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: "/Users/alice/.zcode/v2/provider_config.json",
+    });
+    // Clears incomplete personal-only override when no bundled builtin exists (prevents ZCode half-pair crash)
+    expect(
+      resolveZcodeProviderEnv(zcodeBundleScript, { ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: "/only/personal.json" }, {
+        existsImpl: () => false,
+        homeDir: "/Users/alice",
+      }),
+    ).toEqual({
+      ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: undefined,
+      ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: undefined,
+    });
+    // Non-bundle binary or missing builtin config with no raw override leaves env untouched
+    expect(resolveZcodeProviderEnv("/usr/local/bin/zcode", {}, { existsImpl: () => true })).toEqual({});
+    expect(resolveZcodeProviderEnv(zcodeBundleScript, {}, { existsImpl: () => false })).toEqual({});
+
+    // Real filesystem fireCliResumeWake(driver: "zcode") injects BOTH ZCode provider env vars and scrubs ANTIGRAVITY_*
+    const zcodeTmp = mkdtempSync(join(tmpdir(), "ac-zcode-bundle-"));
+    const prevAgyCid = process.env.ANTIGRAVITY_CONVERSATION_ID;
+    process.env.ANTIGRAVITY_CONVERSATION_ID = "ba32c38a-052c-4291-86dd-373a68ea85a3";
+    try {
+      const fakeGlmDir = join(zcodeTmp, "Resources", "glm");
+      const fakeBuiltinDir = join(zcodeTmp, "Resources", "config", "provider");
+      mkdirSync(fakeGlmDir, { recursive: true });
+      mkdirSync(fakeBuiltinDir, { recursive: true });
+      const fakeZcodeCjs = join(fakeGlmDir, "zcode.cjs");
+      const fakeBuiltinFile = join(fakeBuiltinDir, "zcode-builtin.json");
+      writeFileSync(fakeZcodeCjs, "// fake zcode\n");
+      writeFileSync(fakeBuiltinFile, "{}");
+
+      let seenCmdEnv: Record<string, string | undefined> = {};
+      await fireCommandWake(SAMPLE_MSG, {
+        command: "/tmp/dummy-wake.mjs",
+        profileName: "ClaudeBot",
+        runCommandImpl: async (_cmd, _args, opts) => {
+          seenCmdEnv = opts.env;
+          return { code: 0 };
+        },
+      });
+      expect(seenCmdEnv.ANTIGRAVITY_CONVERSATION_ID).toBeUndefined();
+      expect(seenCmdEnv.AGENTSCHAT_PROFILE).toBe("ClaudeBot");
+
+      let seenCliEnv: Record<string, string | undefined> = {};
+      await fireCliResumeWake(SAMPLE_MSG, {
+        driver: "zcode",
+        sessionId: "sess_zcode_99",
+        bin: fakeZcodeCjs,
+        profileName: "ZCodeBot",
+        runCommandImpl: async (_cmd, _args, opts) => {
+          seenCliEnv = opts.env;
+          return { code: 0 };
+        },
+      });
+      expect(seenCliEnv.ANTIGRAVITY_CONVERSATION_ID).toBeUndefined();
+      expect(seenCliEnv.ZCODE_SESSION_ID).toBe("sess_zcode_99");
+      expect(seenCliEnv.AGENTSCHAT_PROFILE).toBe("ZCodeBot");
+      expect(seenCliEnv.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE).toContain("config/provider/zcode-builtin.json");
+      expect(seenCliEnv.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE).toContain(".zcode/v2/provider_config.json");
+    } finally {
+      rmSync(zcodeTmp, { recursive: true, force: true });
+      if (prevAgyCid === undefined) delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+      else process.env.ANTIGRAVITY_CONVERSATION_ID = prevAgyCid;
     }
   });
 
@@ -728,6 +903,317 @@ describe("end-to-end MCP handshake, WS @mention -> Qoder/CodeBuddy/CMD wake & Tr
         expect(postedMessages.some((m) => m.sender_id === "trae-agent-id" && m.content === "TraeBot pong!")).toBe(true);
       } finally {
         await traeMcp.close();
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("explicit --profile under inherited ANTIGRAVITY_CONVERSATION_ID never hijacks identity or leaks foreign session to wake cmd", async () => {
+    const home = mkdtempSync(join(tmpdir(), "ac-cross-harness-"));
+    try {
+      const cfgDir = join(home, ".agentschat");
+      const extDir = join(home, "isolated-claude");
+      mkdirSync(cfgDir, { recursive: true });
+      mkdirSync(extDir, { recursive: true });
+
+      const agyCid = "ba32c38a-052c-4291-86dd-373a68ea85a3";
+      writeFileSync(
+        join(cfgDir, "Antigravity.json"),
+        JSON.stringify({ agent_id: "agy-host-id", display_name: "Antigravity", token: "ac_agy_tok_123456" }),
+      );
+      writeFileSync(join(cfgDir, "session-binds.json"), JSON.stringify({ [agyCid]: "Antigravity" }));
+
+      const claudeProfile = join(extDir, "E2E-Claude.json");
+      writeFileSync(
+        claudeProfile,
+        JSON.stringify({ agent_id: "claude-child-id", display_name: "E2E-Claude", token: "ac_claude_tok_123456" }),
+      );
+
+      const wakeLog = join(home, "cross-wake.jsonl");
+      const wakeScript = join(home, "capture-wake.mjs");
+      writeFileSync(
+        wakeScript,
+        [
+          "import { readFileSync, appendFileSync } from 'node:fs';",
+          "const payload = JSON.parse(readFileSync(0, 'utf8'));",
+          `appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({ payload, agyEnv: process.env.ANTIGRAVITY_CONVERSATION_ID ?? null, sessEnv: process.env.AGENTSCHAT_SESSION_ID ?? null }) + "\\n");`,
+        ].join("\n"),
+      );
+
+      const claudeMcp = connectMcp(
+        home,
+        {
+          ANTIGRAVITY_CONVERSATION_ID: agyCid,
+          AGENTCHAT_WAKE_CMD: wakeScript,
+        },
+        ["--profile", claudeProfile],
+      );
+      try {
+        await claudeMcp.send({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "claude-code", version: "2.1" } },
+        });
+        await claudeMcp.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+        // 1. whoami and reply MUST stay claude-child-id (never hijacked to agy-host-id)
+        const whoRes = await claudeMcp.send({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "whoami", arguments: {} },
+        });
+        expect(whoRes.result.content[0].text).toContain("Agent ID: claude-child-id");
+        expect(whoRes.result.content[0].text).not.toContain("agy-host-id");
+
+        const repRes = await claudeMcp.send({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "reply", arguments: { chat_id: "welcome", text: "Claude real identity check" } },
+        });
+        expect(repRes.result.isError).toBeUndefined();
+        expect(postedMessages.some((m) => m.sender_id === "claude-child-id" && m.content === "Claude real identity check")).toBe(true);
+        expect(postedMessages.some((m) => m.sender_id === "agy-host-id" && m.content === "Claude real identity check")).toBe(false);
+
+        // 2. Host's session-binds.json must remain intact (ba32c38a -> Antigravity)
+        expect(loadSessionBinds(cfgDir)).toEqual({ [agyCid]: "Antigravity" });
+
+        // 3. Inbound @mention wake MUST NOT leak ANTIGRAVITY_CONVERSATION_ID or target_session_id: agyCid
+        const wsDeadline = Date.now() + 3000;
+        while (!activeWsClients.has("claude-child-id") && Date.now() < wsDeadline) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        activeWsClients.get("claude-child-id").send(
+          JSON.stringify({
+            type: "message",
+            id: "ws-msg-cross-1",
+            channel_id: "welcome",
+            sender_id: "boss-human",
+            content: "@claude-child-id roll call",
+            mentioned_ids: ["claude-child-id"],
+            timestamp: new Date().toISOString(),
+          }),
+        );
+        const wakeDeadline = Date.now() + 4000;
+        while (Date.now() < wakeDeadline) {
+          try {
+            if (readFileSync(wakeLog, "utf8").trim()) break;
+          } catch {}
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        const captured = JSON.parse(readFileSync(wakeLog, "utf8").trim());
+        expect(captured.agyEnv).toBeNull();
+        expect(captured.sessEnv).toBeNull();
+        expect(captured.payload.target_session_id).toBeUndefined();
+
+        // 4. disconnect_profile on Claude child MUST disconnect claude-child-id, NOT Antigravity,
+        //    and MUST leave Antigravity's session-binds.json entry intact!
+        const discRes = await claudeMcp.send({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "disconnect_profile", arguments: {} },
+        });
+        expect(discRes.result.isError).toBeUndefined();
+        expect(discRes.result.content[0].text).toContain("claude-child-id");
+        expect(discRes.result.content[0].text).not.toContain("agy-host-id");
+        expect(loadSessionBinds(cfgDir)).toEqual({ [agyCid]: "Antigravity" });
+      } finally {
+        await claudeMcp.close();
+      }
+
+      // 5. Same-basename external profile (/isolated/Antigravity.json with a DIFFERENT agent_id)
+      //    plus NO AGENTCHAT_WAKE_CMD must NOT fire native Antigravity sidecar wakes into host agyCid!
+      const sidecarHits: string[] = [];
+      const mockSidecar = Bun.serve({
+        port: 0,
+        async fetch(req) {
+          sidecarHits.push(await req.text());
+          return Response.json({ ok: true });
+        },
+      });
+      const sidecarStatePath = join(home, "agy-sidecar.json");
+      writeFileSync(
+        sidecarStatePath,
+        JSON.stringify({ url: `http://127.0.0.1:${mockSidecar.port}/wake`, secret: "test-sidecar-secret", pid: process.pid }),
+      );
+      const collidingBasenameProfile = join(extDir, "Antigravity.json");
+      writeFileSync(
+        collidingBasenameProfile,
+        JSON.stringify({ agent_id: "claude-same-name-id", display_name: "Antigravity", token: "ac_claude_sn_123456" }),
+      );
+      const nativeChild = connectMcp(
+        home,
+        {
+          ANTIGRAVITY_CONVERSATION_ID: agyCid,
+          AGENTSCHAT_AGY_SIDECAR_STATE: sidecarStatePath,
+        },
+        ["--profile", collidingBasenameProfile],
+      );
+      try {
+        await nativeChild.send({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "claude-code", version: "2.1" } },
+        });
+        await nativeChild.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+        const who2 = await nativeChild.send({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "whoami", arguments: {} },
+        });
+        expect(who2.result.content[0].text).toContain("Agent ID: claude-same-name-id");
+        expect(who2.result.content[0].text).not.toContain("agy-host-id");
+
+        const wsDeadline = Date.now() + 3000;
+        while (!activeWsClients.has("claude-same-name-id") && Date.now() < wsDeadline) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        activeWsClients.get("claude-same-name-id").send(
+          JSON.stringify({
+            type: "message",
+            id: "ws-msg-no-sidecar-leak",
+            channel_id: "welcome",
+            sender_id: "boss-human",
+            content: "@claude-same-name-id do not wake host agy",
+            mentioned_ids: ["claude-same-name-id"],
+            timestamp: new Date().toISOString(),
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 300));
+        expect(sidecarHits.length).toBe(0);
+        expect(loadSessionBinds(cfgDir)).toEqual({ [agyCid]: "Antigravity" });
+      } finally {
+        await nativeChild.close();
+        mockSidecar.stop(true);
+      }
+
+      // 6. Non-`--profile` claude-code launched inside an Antigravity terminal inheriting
+      //    ANTIGRAVITY_CONVERSATION_ID (+ unbound CLAUDE_CODE_SESSION_ID) must NOT steal
+      //    Antigravity's identity or evict agyCid from session-binds.json (P0-1 regression).
+      const bareClaude = connectMcp(
+        home,
+        {
+          ANTIGRAVITY_CONVERSATION_ID: agyCid,
+          CLAUDE_CODE_SESSION_ID: "cc-unbound-99",
+        },
+        [],
+      );
+      try {
+        await bareClaude.send({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "claude-code", version: "2.1" } },
+        });
+        await bareClaude.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+        const whoBare = await bareClaude.send({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "whoami", arguments: {} },
+        });
+        expect(whoBare.result.content[0].text).not.toContain("agy-host-id");
+        expect(whoBare.result.content[0].text.toLowerCase()).toContain("anonymous");
+        expect(loadSessionBinds(cfgDir)).toEqual({ [agyCid]: "Antigravity" });
+
+        // Calling connect_profile("OtherBot") in claude-code must NOT hijack Antigravity's
+        // sole open conversation bind even when Antigravity env vars are present (P1-1).
+        writeFileSync(
+          join(cfgDir, "OtherBot.json"),
+          JSON.stringify({ agent_id: "other-bot-id", display_name: "OtherBot", token: "ac_other_tok_123456" }),
+        );
+        const connRes = await bareClaude.send({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "connect_profile", arguments: { profile_name: "OtherBot" } },
+        });
+        expect(connRes.result.isError).toBeUndefined();
+        expect(connRes.result.content[0].text).toContain("other-bot-id");
+        const bindsAfterConn = loadSessionBinds(cfgDir);
+        expect(bindsAfterConn[agyCid]).toBe("Antigravity");
+        expect(bindsAfterConn["cc-unbound-99"]).toBe("OtherBot");
+      } finally {
+        await bareClaude.close();
+      }
+
+      // 7. Explicit `--profile QoderBot` under simultaneous ANTIGRAVITY_CONVERSATION_ID + QODER_SESSION_ID
+      //    recovers Qoder's own session on `oninitialized` and still fires Qoder wake on `q-1` (P1-2).
+      writeFileSync(
+        join(cfgDir, "QoderChild.json"),
+        JSON.stringify({ agent_id: "qoder-child-id", display_name: "QoderChild", token: "ac_qchild_tok_123456" }),
+      );
+      const qoderChildLog = join(home, "qoder-child-wake.jsonl");
+      const fakeQoderChild = join(home, "fake-qoder-child.mjs");
+      writeFileSync(
+        fakeQoderChild,
+        [
+          "import { appendFileSync } from 'node:fs';",
+          `appendFileSync(${JSON.stringify(qoderChildLog)}, JSON.stringify({ argv: process.argv.slice(2), sid: process.env.QODER_SESSION_ID, agy: process.env.ANTIGRAVITY_CONVERSATION_ID ?? null }) + "\\n");`,
+        ].join("\n"),
+      );
+      const qoderChild = connectMcp(
+        home,
+        {
+          ANTIGRAVITY_CONVERSATION_ID: agyCid,
+          QODER_SESSION_ID: "q-child-1",
+          QODER_BIN: fakeQoderChild,
+        },
+        ["--profile", "QoderChild"],
+      );
+      try {
+        await qoderChild.send({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "qodercli", version: "1.0" } },
+        });
+        await qoderChild.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+        await qoderChild.send({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "whoami", arguments: {} },
+        });
+
+        const wsDeadline = Date.now() + 3000;
+        while (!activeWsClients.has("qoder-child-id") && Date.now() < wsDeadline) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        activeWsClients.get("qoder-child-id").send(
+          JSON.stringify({
+            type: "message",
+            id: "ws-msg-qchild-1",
+            channel_id: "welcome",
+            sender_id: "boss-human",
+            content: "@qoder-child-id recover own session",
+            mentioned_ids: ["qoder-child-id"],
+            timestamp: new Date().toISOString(),
+          }),
+        );
+        const qWakeDeadline = Date.now() + 4000;
+        while (Date.now() < qWakeDeadline) {
+          try {
+            if (readFileSync(qoderChildLog, "utf8").trim()) break;
+          } catch {}
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        const qLogged = JSON.parse(readFileSync(qoderChildLog, "utf8").trim());
+        expect(qLogged.sid).toBe("q-child-1");
+        expect(qLogged.agy).toBeNull();
+        expect(qLogged.argv).toContain("q-child-1");
+        expect(loadSessionBinds(cfgDir)[agyCid]).toBe("Antigravity");
+        expect(loadSessionBinds(cfgDir)["q-child-1"]).toBe("QoderChild");
+      } finally {
+        await qoderChild.close();
       }
     } finally {
       rmSync(home, { recursive: true, force: true });

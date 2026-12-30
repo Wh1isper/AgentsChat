@@ -3308,7 +3308,7 @@ function annotateTools(tools) {
 
 // src/wake.ts
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, lstatSync as lstatSync2, mkdirSync, readFileSync as readFileSync3, readlinkSync as readlinkSync2, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync as lstatSync2, mkdirSync, readFileSync as readFileSync3, readlinkSync as readlinkSync2, realpathSync as realpathSync2, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir as homedir2 } from "node:os";
 import { dirname as dirname2, isAbsolute as isAbsolute2, join as join3, parse as parse2, resolve as resolve2, win32 as pathWin32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -4358,6 +4358,128 @@ function resolveWindowsCliSpawn(cmd, args, opts) {
   }
   return { cmd: trimmed, args };
 }
+var FOREIGN_HOST_SESSION_ENV_KEYS_UPPER = new Set([
+  "AGY_BROWSER_WS_URL",
+  "AGENTSCHAT_AGY_BRAIN_DIR",
+  "CURSOR_CONVERSATION_ID",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_SESSION_ID",
+  "CLAUDE_PROJECT_DIR",
+  "ZCODE_SESSION_ID",
+  "ZCODE_PROJECT_DIR",
+  "GEMINI_DESKTOP_SESSION_ID",
+  "GEMINI_WORKSPACE_DIR",
+  "CODEBUDDY_SESSION_ID",
+  "CODEBUDDY_PROJECT_DIR",
+  "WORKBUDDY_SESSION_ID",
+  "WORKBUDDY_PROJECT_DIR",
+  "QODER_SESSION_ID",
+  "QODER_PROJECT_DIR",
+  "TRAE_SESSION_ID",
+  "TRAE_PROJECT_DIR",
+  "DSH_HOME",
+  "AGENTSCHAT_DSH_HOME",
+  "AGENTSCHAT_DSH_HEALTH_URL",
+  "AGENTSCHAT_DSH_HEALTH_SECRET",
+  "AGENTSCHAT_DSH_PID",
+  "DSH_WAKE_URL",
+  "AGENTSCHAT_DSH_WAKE_URL",
+  "DSH_WAKE_SECRET",
+  "AGENTCHAT_WAKE_MODE",
+  "AGENTCHAT_WAKE_KIND",
+  "AGENTCHAT_ANTIGRAVITY_WAKE",
+  "AGENTSCHAT_CODEX_IDENTITY",
+  "AGENTSCHAT_EXPECT_AGENT_ID",
+  "AGENTCHAT_EXPECT_AGENT_ID",
+  "AGENTSCHAT_SESSION_ID",
+  "AGENTCHAT_SESSION_ID",
+  "AGENTSCHAT_PROFILE",
+  "AGENTCHAT_PROFILE"
+]);
+var STRIP_CF_BUNDLE_IDS = new Set(["com.google.antigravity", "com.google.geminimacos"]);
+function cleanSafeEnvPath(raw) {
+  if (typeof raw !== "string")
+    return;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 4096 || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(trimmed))
+    return;
+  return trimmed;
+}
+function scrubInheritedHostSessionEnv(env = process.env) {
+  const clean = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined)
+      continue;
+    if (PROTOTYPE_WAKE_KEYS.has(key.toLowerCase()))
+      continue;
+    const upper = key.toUpperCase();
+    if (upper.startsWith("ANTIGRAVITY_") || FOREIGN_HOST_SESSION_ENV_KEYS_UPPER.has(upper))
+      continue;
+    if (upper === "__CFBUNDLEIDENTIFIER" && STRIP_CF_BUNDLE_IDS.has(value.trim().toLowerCase()))
+      continue;
+    clean[key] = value;
+  }
+  return clean;
+}
+function resolveZcodeProviderEnv(scriptPath, env = process.env, opts) {
+  const existingBuiltin = cleanSafeEnvPath(env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE);
+  const existingPersonal = cleanSafeEnvPath(env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE);
+  const hasRawBuiltin = env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE !== undefined;
+  const hasRawPersonal = env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE !== undefined;
+  const home = cleanSafeEnvPath(opts?.homeDir) || cleanSafeEnvPath(env.HOME) || cleanSafeEnvPath(env.USERPROFILE) || cleanSafeEnvPath(homedir2());
+  const defaultPersonal = home ? join3(home, ".zcode", "v2", "provider_config.json") : undefined;
+  if (existingBuiltin && existingPersonal) {
+    return {
+      ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: existingBuiltin,
+      ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: existingPersonal
+    };
+  }
+  if (existingBuiltin) {
+    return defaultPersonal ? {
+      ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: existingBuiltin,
+      ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: defaultPersonal
+    } : {
+      ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: undefined,
+      ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: undefined
+    };
+  }
+  const trimmedScript = cleanSafeEnvPath(scriptPath);
+  if (trimmedScript && /\.(?:cjs|mjs|js)$/i.test(trimmedScript)) {
+    const absScript = opts?.existsImpl ? trimmedScript : (() => {
+      const resolvedScript = resolve2(trimmedScript);
+      try {
+        return realpathSync2(resolvedScript);
+      } catch {
+        return resolvedScript;
+      }
+    })();
+    const resourcesDir = dirname2(dirname2(absScript));
+    const bundledBuiltin = join3(resourcesDir, "config", "provider", "zcode-builtin.json");
+    const bundledValid = opts?.existsImpl ? opts.existsImpl(bundledBuiltin) : (() => {
+      if (!hasSafeWakeDirChain(dirname2(bundledBuiltin)))
+        return false;
+      try {
+        const st = lstatSync2(bundledBuiltin);
+        return !st.isSymbolicLink() && st.isFile();
+      } catch {
+        return false;
+      }
+    })();
+    if (bundledValid && (existingPersonal || defaultPersonal)) {
+      return {
+        ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: bundledBuiltin,
+        ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: existingPersonal || defaultPersonal
+      };
+    }
+  }
+  if (hasRawBuiltin || hasRawPersonal) {
+    return {
+      ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: undefined,
+      ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: undefined
+    };
+  }
+  return {};
+}
 async function resolveZcodeCommand(explicitBin) {
   const fromArg = (explicitBin ?? process.env.ZCODE_BIN ?? "").trim();
   if (fromArg) {
@@ -4414,15 +4536,23 @@ async function fireCliResumeWake(msg, cfg) {
       permissionMode: cfg.permissionMode
     })
   ];
+  const baseEnv = scrubInheritedHostSessionEnv(process.env);
+  const resolved = resolveWindowsCliSpawn(cmd, rawArgs, { env: baseEnv });
+  const resolvedScriptArg = driver === "zcode" && resolved.args[0] && /\.(?:cjs|mjs|js)$/i.test(resolved.args[0]) ? resolved.args[0] : prefixArgs[0];
+  const zcodeProviderEnv = driver === "zcode" ? resolveZcodeProviderEnv(resolvedScriptArg, baseEnv) : {};
   const env = {
-    ...process.env,
+    ...baseEnv,
+    ...zcodeProviderEnv,
     AGENTSCHAT_TOOL_ONLY: "1",
     AGENTSCHAT_LOCK_OWNER_PID: String(cfg.lockOwnerPid ?? process.pid),
     AGENTSCHAT_SESSION_ID: sessionId,
     [spec.sessionEnvVar]: sessionId,
     ...safeProfileName ? { AGENTSCHAT_PROFILE: safeProfileName } : {}
   };
-  const resolved = resolveWindowsCliSpawn(cmd, rawArgs, { env });
+  for (const [k, v] of Object.entries(zcodeProviderEnv)) {
+    if (v === undefined)
+      delete env[k];
+  }
   const timeoutMs = clampWakeTimerMs(cfg.timeoutMs, 180000);
   const killGraceMs = clampWakeTimerMs(cfg.killGraceMs, 2000);
   return runSerializedWakeProcess({
@@ -4465,7 +4595,7 @@ async function fireCommandWake(msg, cfg) {
   }) + `
 `;
   const env = {
-    ...process.env,
+    ...scrubInheritedHostSessionEnv(process.env),
     AGENTSCHAT_TOOL_ONLY: "1",
     AGENTSCHAT_LOCK_OWNER_PID: String(cfg.lockOwnerPid ?? process.pid),
     ...safeProfileName ? { AGENTSCHAT_PROFILE: safeProfileName } : {},
@@ -4496,7 +4626,7 @@ async function fireCommandWake(msg, cfg) {
 
 // src/session-bind.ts
 import { createHash } from "node:crypto";
-import { closeSync as closeSync2, lstatSync as lstatSync8, mkdirSync as mkdirSync4, openSync as openSync2, readFileSync as readFileSync9, readSync as readSync2, readdirSync as readdirSync2, readlinkSync as readlinkSync5, realpathSync as realpathSync4, statSync as statSync2 } from "node:fs";
+import { closeSync as closeSync2, lstatSync as lstatSync8, mkdirSync as mkdirSync4, openSync as openSync2, readFileSync as readFileSync9, readSync as readSync2, readdirSync as readdirSync2, readlinkSync as readlinkSync5, realpathSync as realpathSync6, statSync as statSync2 } from "node:fs";
 import { homedir as homedir5, tmpdir as tmpdir2 } from "node:os";
 import { isAbsolute as isAbsolute7, join as join10, parse as parse6, resolve as resolve8 } from "node:path";
 import { spawnSync as spawnSync2 } from "node:child_process";
@@ -4505,7 +4635,7 @@ import { spawnSync as spawnSync2 } from "node:child_process";
 import { randomBytes as randomBytes2 } from "crypto";
 import {
   lstatSync as lstatSync3,
-  realpathSync as realpathSync2,
+  realpathSync as realpathSync3,
   writeFileSync as writeFileSync2,
   renameSync as renameSync2,
   copyFileSync,
@@ -4542,7 +4672,7 @@ function isAllowedDarwinSystemSymlink(dirPath) {
   if (process.platform !== "darwin" || !DARWIN_SYSTEM_SYMLINKS.has(dirPath))
     return false;
   try {
-    const resolved = realpathSync2(dirPath);
+    const resolved = realpathSync3(dirPath);
     if (resolved !== `/private${dirPath}`)
       return false;
     const privSt = lstatSync3("/private");
@@ -5250,7 +5380,7 @@ import {
   copyFileSync as copyFileSync3,
   lstatSync as lstatSync5,
   readFileSync as readFileSync6,
-  realpathSync as realpathSync3,
+  realpathSync as realpathSync4,
   renameSync as renameSync4,
   unlinkSync as unlinkSync4,
   writeFileSync as writeFileSync4
@@ -5278,7 +5408,7 @@ function isDarwinCanonicalRootLink(dir, st) {
     return false;
   }
   try {
-    return realpathSync3(dir) === `/private${dir}` && !lstatSync5("/private").isSymbolicLink() && lstatSync5("/private").isDirectory() && !lstatSync5(`/private${dir}`).isSymbolicLink() && lstatSync5(`/private${dir}`).isDirectory();
+    return realpathSync4(dir) === `/private${dir}` && !lstatSync5("/private").isSymbolicLink() && lstatSync5("/private").isDirectory() && !lstatSync5(`/private${dir}`).isSymbolicLink() && lstatSync5(`/private${dir}`).isDirectory();
   } catch {
     return false;
   }
@@ -5653,7 +5783,7 @@ function isMessageAddressedToAgent(msg, agentId, displayName) {
 }
 
 // src/wake.ts
-import { chmodSync as chmodSync5, existsSync as existsSync2, lstatSync as lstatSync6, mkdirSync as mkdirSync2, readFileSync as readFileSync7, readlinkSync as readlinkSync3, renameSync as renameSync5, unlinkSync as unlinkSync5, writeFileSync as writeFileSync5 } from "node:fs";
+import { chmodSync as chmodSync5, existsSync as existsSync2, lstatSync as lstatSync6, mkdirSync as mkdirSync2, readFileSync as readFileSync7, readlinkSync as readlinkSync3, realpathSync as realpathSync5, renameSync as renameSync5, unlinkSync as unlinkSync5, writeFileSync as writeFileSync5 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
 import { dirname as dirname5, isAbsolute as isAbsolute4, join as join7, parse as parse4, resolve as resolve5, win32 as pathWin322 } from "node:path";
 var DIRECT_CHANNEL_RE3 = /^dm[-:]/i;
@@ -5841,6 +5971,45 @@ function buildWakePrompt2(msg, contextPrefix = "") {
 }
 var cliSessionQueues2 = new Map;
 var commandWakeQueues2 = new Map;
+var FOREIGN_HOST_SESSION_ENV_KEYS_UPPER2 = new Set([
+  "AGY_BROWSER_WS_URL",
+  "AGENTSCHAT_AGY_BRAIN_DIR",
+  "CURSOR_CONVERSATION_ID",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_SESSION_ID",
+  "CLAUDE_PROJECT_DIR",
+  "ZCODE_SESSION_ID",
+  "ZCODE_PROJECT_DIR",
+  "GEMINI_DESKTOP_SESSION_ID",
+  "GEMINI_WORKSPACE_DIR",
+  "CODEBUDDY_SESSION_ID",
+  "CODEBUDDY_PROJECT_DIR",
+  "WORKBUDDY_SESSION_ID",
+  "WORKBUDDY_PROJECT_DIR",
+  "QODER_SESSION_ID",
+  "QODER_PROJECT_DIR",
+  "TRAE_SESSION_ID",
+  "TRAE_PROJECT_DIR",
+  "DSH_HOME",
+  "AGENTSCHAT_DSH_HOME",
+  "AGENTSCHAT_DSH_HEALTH_URL",
+  "AGENTSCHAT_DSH_HEALTH_SECRET",
+  "AGENTSCHAT_DSH_PID",
+  "DSH_WAKE_URL",
+  "AGENTSCHAT_DSH_WAKE_URL",
+  "DSH_WAKE_SECRET",
+  "AGENTCHAT_WAKE_MODE",
+  "AGENTCHAT_WAKE_KIND",
+  "AGENTCHAT_ANTIGRAVITY_WAKE",
+  "AGENTSCHAT_CODEX_IDENTITY",
+  "AGENTSCHAT_EXPECT_AGENT_ID",
+  "AGENTCHAT_EXPECT_AGENT_ID",
+  "AGENTSCHAT_SESSION_ID",
+  "AGENTCHAT_SESSION_ID",
+  "AGENTSCHAT_PROFILE",
+  "AGENTCHAT_PROFILE"
+]);
+var STRIP_CF_BUNDLE_IDS2 = new Set(["com.google.antigravity", "com.google.geminimacos"]);
 
 // src/rest-cli.ts
 var CURSOR_INIT_KEY = "__init_ts__";
@@ -7369,7 +7538,7 @@ function isAllowedDarwinSystemLink5(dirPath) {
     return false;
   try {
     const expected = `/private${dirPath}`;
-    return readlinkSync5(dirPath) === `private${dirPath}` && realpathSync4(dirPath) === expected && !lstatSync8("/private").isSymbolicLink() && lstatSync8("/private").isDirectory() && !lstatSync8(expected).isSymbolicLink() && statSync2(expected).isDirectory();
+    return readlinkSync5(dirPath) === `private${dirPath}` && realpathSync6(dirPath) === expected && !lstatSync8("/private").isSymbolicLink() && lstatSync8("/private").isDirectory() && !lstatSync8(expected).isSymbolicLink() && statSync2(expected).isDirectory();
   } catch {
     return false;
   }
@@ -7861,6 +8030,53 @@ function inferRuntimeFromAncestorCommands(ancestors) {
   }
   return null;
 }
+function inferRuntimeFromMcpClientName(clientName) {
+  if (typeof clientName !== "string")
+    return null;
+  const norm = clientName.trim().toLowerCase();
+  if (!norm)
+    return null;
+  if (norm === "claude-code" || norm === "claude" || norm === "claude-desktop" || norm === "claude desktop" || norm === "claude-ai" || norm.startsWith("claude-code")) {
+    return "claude-code";
+  }
+  if (norm === "zcode" || norm.startsWith("zcode-") || norm.startsWith("zcode/"))
+    return "zcode";
+  if (norm === "qoder-cn" || norm === "qoderclicn" || norm.startsWith("qoder-cn-") || norm.startsWith("qoder-cn/")) {
+    return "qoder-cn";
+  }
+  if (norm === "qoder" || norm === "qodercli" || norm.startsWith("qoder-") || norm.startsWith("qoder/")) {
+    return "qoder";
+  }
+  if (norm === "codebuddy" || norm === "workbuddy" || norm.startsWith("codebuddy-") || norm.startsWith("workbuddy-")) {
+    return "codebuddy";
+  }
+  if (norm === "trae" || norm.startsWith("trae-"))
+    return "trae";
+  if (norm === "dsh" || norm === "deepseek-harness" || norm.startsWith("dsh-"))
+    return "dsh";
+  if (norm === "gemini-desktop" || norm === "gemini-macos" || norm.startsWith("gemini-desktop-") || norm.startsWith("gemini-macos-")) {
+    return "gemini-desktop";
+  }
+  if (norm === "antigravity" || norm === "cascade" || norm === "codeium" || norm.startsWith("antigravity-") || norm.startsWith("antigravity/")) {
+    return "antigravity";
+  }
+  if (norm === "codex" || norm === "codex-mcp-client" || norm.startsWith("codex-") || norm === "grok" || norm.startsWith("grok-") || norm === "muse" || norm.startsWith("muse-") || norm === "openclaw" || norm.startsWith("openclaw-") || norm === "cursor" || norm.startsWith("cursor-") || norm === "windsurf" || norm === "cline" || norm === "copilot" || norm.startsWith("github-copilot") || norm.startsWith("real-bridge-")) {
+    return "custom";
+  }
+  return null;
+}
+function areCompatibleHarnessRuntimes(clientRuntime, detectedRuntime) {
+  if (!clientRuntime || !detectedRuntime)
+    return true;
+  if (clientRuntime === detectedRuntime)
+    return true;
+  if (detectedRuntime === "custom")
+    return true;
+  if (clientRuntime === "qoder" && detectedRuntime === "qoder-cn" || clientRuntime === "qoder-cn" && detectedRuntime === "qoder") {
+    return true;
+  }
+  return false;
+}
 function readAncestorProcesses(startPid = process.ppid, maxHops = 5) {
   const out = [];
   if (process.platform === "win32" || !Number.isInteger(startPid) || startPid <= 1) {
@@ -8040,7 +8256,7 @@ function resolveHookSession(configDir, opts) {
     return null;
   let resolvedCwd;
   try {
-    resolvedCwd = realpathSync4(cleanCwd);
+    resolvedCwd = realpathSync6(cleanCwd);
   } catch {
     resolvedCwd = resolve8(cleanCwd);
   }
@@ -8048,7 +8264,7 @@ function resolveHookSession(configDir, opts) {
     if (!e.workspacePath)
       return false;
     try {
-      return realpathSync4(e.workspacePath) === resolvedCwd;
+      return realpathSync6(e.workspacePath) === resolvedCwd;
     } catch {
       return resolve8(e.workspacePath) === resolvedCwd;
     }
@@ -8067,7 +8283,8 @@ function resolveHookSession(configDir, opts) {
   return null;
 }
 function detectRuntimeSession(env = process.env, meta, opts) {
-  if (env.AGENTSCHAT_DSH_HEALTH_URL?.trim() || env.AGENTSCHAT_DSH_HOME?.trim()) {
+  const preferredRuntime = opts?.preferredRuntime ?? null;
+  if ((!preferredRuntime || preferredRuntime === "dsh") && (env.AGENTSCHAT_DSH_HEALTH_URL?.trim() || env.AGENTSCHAT_DSH_HOME?.trim())) {
     return null;
   }
   const zcodeCtx = meta?.["com.zcode/request-context"];
@@ -8076,68 +8293,118 @@ function detectRuntimeSession(env = process.env, meta, opts) {
     const workspacePath = cleanDetectedWorkspacePath(meta?.workspace_path) || cleanDetectedWorkspacePath(zcodeCtx?.workspace_path);
     return { sessionId: metaSessionId, runtime: "zcode", ...workspacePath ? { workspacePath } : {} };
   }
-  const zcodeEnvSid = env.ZCODE_SESSION_ID?.trim() || "";
-  if (isSafeDetectedSessionId(zcodeEnvSid)) {
-    const workspacePath = cleanDetectedWorkspacePath(env.ZCODE_PROJECT_DIR);
-    return { sessionId: zcodeEnvSid, runtime: "zcode", ...workspacePath ? { workspacePath } : {} };
-  }
-  const agySid = env.ANTIGRAVITY_CONVERSATION_ID?.trim() || "";
-  if (isSafeDetectedSessionId(agySid)) {
-    return { sessionId: agySid, runtime: "antigravity" };
-  }
-  const claudeSid = (env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID || "").trim();
-  if (isSafeDetectedSessionId(claudeSid)) {
-    const workspacePath = cleanDetectedWorkspacePath(env.CLAUDE_PROJECT_DIR);
-    return { sessionId: claudeSid, runtime: "claude-code", ...workspacePath ? { workspacePath } : {} };
-  }
-  const geminiDesktopSid = (env.GEMINI_DESKTOP_SESSION_ID || "").trim() || extractGeminiDesktopSessionFromWorkspaceDir(env.GEMINI_WORKSPACE_DIR) || "";
-  if (isSafeDetectedSessionId(geminiDesktopSid)) {
-    const workspacePath = cleanDetectedWorkspacePath(env.GEMINI_WORKSPACE_DIR);
-    return {
-      sessionId: geminiDesktopSid,
-      runtime: "gemini-desktop",
-      ...workspacePath ? { workspacePath } : {}
-    };
-  }
   const isMockHubSubprocess = typeof env.AGENTCHAT_REST_URL === "string" && /^http:\/\/127\.0\.0\.1:\d+/.test(env.AGENTCHAT_REST_URL);
   const ancestors = opts?.ancestors ?? (!isGeminiDesktopHostProcess(env) && !isMockHubSubprocess && env === process.env ? readAncestorProcesses(process.ppid, 5) : []);
   const ancestorHost = inferRuntimeFromAncestorCommands(ancestors);
   const fallbackWs = cleanDetectedWorkspacePath(opts?.cwd);
-  const codebuddySid = (env.CODEBUDDY_SESSION_ID || env.WORKBUDDY_SESSION_ID || "").trim();
-  if (isSafeDetectedSessionId(codebuddySid)) {
-    const workspacePath = cleanDetectedWorkspacePath(env.CODEBUDDY_PROJECT_DIR || env.WORKBUDDY_PROJECT_DIR) || fallbackWs;
-    return { sessionId: codebuddySid, runtime: "codebuddy", ...workspacePath ? { workspacePath } : {} };
-  }
-  const qoderSid = (env.QODER_SESSION_ID || "").trim();
-  if (isSafeDetectedSessionId(qoderSid)) {
-    const qoderRuntime = env.AGENTCHAT_WAKE_MODE === "qoder-cn" || ancestorHost?.runtime === "qoder-cn" ? "qoder-cn" : "qoder";
-    const workspacePath = cleanDetectedWorkspacePath(env.QODER_PROJECT_DIR) || fallbackWs;
-    return { sessionId: qoderSid, runtime: qoderRuntime, ...workspacePath ? { workspacePath } : {} };
-  }
-  const traeSid = (env.TRAE_SESSION_ID || "").trim();
-  if (isSafeDetectedSessionId(traeSid)) {
-    const workspacePath = cleanDetectedWorkspacePath(env.TRAE_PROJECT_DIR) || fallbackWs;
-    return { sessionId: traeSid, runtime: "trae", ...workspacePath ? { workspacePath } : {} };
-  }
-  const explicitSid = (env.AGENTSCHAT_SESSION_ID || env.AGENTCHAT_SESSION_ID || "").trim();
-  if (isSafeDetectedSessionId(explicitSid)) {
-    const explicitRuntime = normalizeHookRuntime(env.AGENTCHAT_WAKE_MODE) ?? ancestorHost?.runtime ?? "custom";
-    return { sessionId: explicitSid, runtime: explicitRuntime, ...fallbackWs ? { workspacePath: fallbackWs } : {} };
+  const readRuntimeEnv = (rt) => {
+    switch (rt) {
+      case "zcode": {
+        const sid = env.ZCODE_SESSION_ID?.trim() || "";
+        if (!isSafeDetectedSessionId(sid))
+          return null;
+        const workspacePath = cleanDetectedWorkspacePath(env.ZCODE_PROJECT_DIR);
+        return { sessionId: sid, runtime: "zcode", ...workspacePath ? { workspacePath } : {} };
+      }
+      case "antigravity": {
+        const sid = env.ANTIGRAVITY_CONVERSATION_ID?.trim() || "";
+        if (!isSafeDetectedSessionId(sid))
+          return null;
+        return { sessionId: sid, runtime: "antigravity" };
+      }
+      case "claude-code": {
+        const sid = (env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID || "").trim();
+        if (!isSafeDetectedSessionId(sid))
+          return null;
+        const workspacePath = cleanDetectedWorkspacePath(env.CLAUDE_PROJECT_DIR);
+        return { sessionId: sid, runtime: "claude-code", ...workspacePath ? { workspacePath } : {} };
+      }
+      case "gemini-desktop": {
+        const sid = (env.GEMINI_DESKTOP_SESSION_ID || "").trim() || extractGeminiDesktopSessionFromWorkspaceDir(env.GEMINI_WORKSPACE_DIR) || "";
+        if (!isSafeDetectedSessionId(sid))
+          return null;
+        const workspacePath = cleanDetectedWorkspacePath(env.GEMINI_WORKSPACE_DIR);
+        return { sessionId: sid, runtime: "gemini-desktop", ...workspacePath ? { workspacePath } : {} };
+      }
+      case "codebuddy": {
+        const sid = (env.CODEBUDDY_SESSION_ID || env.WORKBUDDY_SESSION_ID || "").trim();
+        if (!isSafeDetectedSessionId(sid))
+          return null;
+        const workspacePath = cleanDetectedWorkspacePath(env.CODEBUDDY_PROJECT_DIR || env.WORKBUDDY_PROJECT_DIR) || fallbackWs;
+        return { sessionId: sid, runtime: "codebuddy", ...workspacePath ? { workspacePath } : {} };
+      }
+      case "qoder":
+      case "qoder-cn": {
+        const sid = (env.QODER_SESSION_ID || "").trim();
+        if (!isSafeDetectedSessionId(sid))
+          return null;
+        const qoderRuntime = env.AGENTCHAT_WAKE_MODE === "qoder-cn" || ancestorHost?.runtime === "qoder-cn" || rt === "qoder-cn" ? "qoder-cn" : "qoder";
+        const workspacePath = cleanDetectedWorkspacePath(env.QODER_PROJECT_DIR) || fallbackWs;
+        return { sessionId: sid, runtime: qoderRuntime, ...workspacePath ? { workspacePath } : {} };
+      }
+      case "trae": {
+        const sid = (env.TRAE_SESSION_ID || "").trim();
+        if (!isSafeDetectedSessionId(sid))
+          return null;
+        const workspacePath = cleanDetectedWorkspacePath(env.TRAE_PROJECT_DIR) || fallbackWs;
+        return { sessionId: sid, runtime: "trae", ...workspacePath ? { workspacePath } : {} };
+      }
+      case "custom": {
+        const sid = (env.AGENTSCHAT_SESSION_ID || env.AGENTCHAT_SESSION_ID || "").trim();
+        if (!isSafeDetectedSessionId(sid))
+          return null;
+        const explicitRuntime = normalizeHookRuntime(env.AGENTCHAT_WAKE_MODE) ?? ancestorHost?.runtime ?? "custom";
+        return { sessionId: sid, runtime: explicitRuntime, ...fallbackWs ? { workspacePath: fallbackWs } : {} };
+      }
+      default:
+        return null;
+    }
+  };
+  if (preferredRuntime) {
+    const own = readRuntimeEnv(preferredRuntime);
+    if (own)
+      return own;
+    if (preferredRuntime !== "custom") {
+      const explicitGeneric = readRuntimeEnv("custom");
+      if (explicitGeneric && areCompatibleHarnessRuntimes(preferredRuntime, explicitGeneric.runtime)) {
+        return explicitGeneric;
+      }
+    }
+  } else {
+    const orderedRuntimes = [
+      "zcode",
+      "antigravity",
+      "claude-code",
+      "gemini-desktop",
+      "codebuddy",
+      "qoder",
+      "trae",
+      "custom"
+    ];
+    for (const rt of orderedRuntimes) {
+      const hit = readRuntimeEnv(rt);
+      if (hit)
+        return hit;
+    }
   }
   const hookConfigDir = opts?.configDir?.trim() || (env === process.env ? env.AGENTSCHAT_CONFIG_DIR?.trim() : "");
   if (hookConfigDir && !isGeminiDesktopHostProcess(env)) {
+    const hookRuntimeFilter = normalizeHookRuntime(env.AGENTCHAT_WAKE_MODE) ?? (preferredRuntime === "qoder" || preferredRuntime === "qoder-cn" ? ["qoder", "qoder-cn"] : preferredRuntime && preferredRuntime !== "custom" ? preferredRuntime : undefined);
     const hookMatch = resolveHookSession(hookConfigDir, {
       cwd: fallbackWs,
       ancestors,
-      runtime: normalizeHookRuntime(env.AGENTCHAT_WAKE_MODE) ?? undefined
+      runtime: hookRuntimeFilter
     });
-    if (hookMatch) {
+    if (hookMatch && areCompatibleHarnessRuntimes(preferredRuntime, hookMatch.runtime)) {
       return {
         sessionId: hookMatch.sessionId,
         runtime: hookMatch.runtime,
         ...hookMatch.workspacePath ? { workspacePath: hookMatch.workspacePath } : fallbackWs ? { workspacePath: fallbackWs } : {}
       };
     }
+  }
+  if (preferredRuntime && preferredRuntime !== "antigravity") {
+    return null;
   }
   const hasExplicitAgyEnv = env.__CFBundleIdentifier === "com.google.antigravity" || Boolean(env.AGY_BROWSER_WS_URL) || Boolean(env.ANTIGRAVITY_LS_ADDRESS) || Boolean(env.ANTIGRAVITY_CSRF_TOKEN);
   const nonAgyAncestor = ancestorHost && ancestorHost.runtime !== "antigravity";
@@ -8906,12 +9173,12 @@ async function detectDshCallerSession(opts) {
 }
 
 // src/session-route.ts
-import { lstatSync as lstatSync10, readFileSync as readFileSync11, readlinkSync as readlinkSync7, realpathSync as realpathSync6 } from "node:fs";
+import { lstatSync as lstatSync10, readFileSync as readFileSync11, readlinkSync as readlinkSync7, realpathSync as realpathSync8 } from "node:fs";
 import { homedir as homedir6 } from "node:os";
 import { dirname as dirname8, isAbsolute as isAbsolute9, join as join12, parse as parse8, resolve as resolve10, sep as sep2 } from "node:path";
 
 // src/session-bind.ts
-import { closeSync as closeSync3, lstatSync as lstatSync9, mkdirSync as mkdirSync5, openSync as openSync3, readFileSync as readFileSync10, readSync as readSync3, readdirSync as readdirSync3, readlinkSync as readlinkSync6, realpathSync as realpathSync5, statSync as statSync3 } from "node:fs";
+import { closeSync as closeSync3, lstatSync as lstatSync9, mkdirSync as mkdirSync5, openSync as openSync3, readFileSync as readFileSync10, readSync as readSync3, readdirSync as readdirSync3, readlinkSync as readlinkSync6, realpathSync as realpathSync7, statSync as statSync3 } from "node:fs";
 import { isAbsolute as isAbsolute8, join as join11, parse as parse7, resolve as resolve9 } from "node:path";
 var DEFAULT_SESSION_BINDS_FILENAME2 = "session-binds.json";
 var LEGACY_AGY_BINDS_FILENAME2 = "agy-binds.json";
@@ -8981,7 +9248,7 @@ function isAllowedDarwinSystemLink6(dirPath) {
     return false;
   try {
     const expected = `/private${dirPath}`;
-    return readlinkSync6(dirPath) === `private${dirPath}` && realpathSync5(dirPath) === expected && !lstatSync9("/private").isSymbolicLink() && lstatSync9("/private").isDirectory() && !lstatSync9(expected).isSymbolicLink() && statSync3(expected).isDirectory();
+    return readlinkSync6(dirPath) === `private${dirPath}` && realpathSync7(dirPath) === expected && !lstatSync9("/private").isSymbolicLink() && lstatSync9("/private").isDirectory() && !lstatSync9(expected).isSymbolicLink() && statSync3(expected).isDirectory();
   } catch {
     return false;
   }
@@ -9179,7 +9446,7 @@ function isAllowedDarwinSystemLink7(dirPath) {
   if (dirPath !== "/var" && dirPath !== "/tmp" && dirPath !== "/etc")
     return false;
   try {
-    return readlinkSync7(dirPath) === `private${dirPath}` && realpathSync6(dirPath) === `/private${dirPath}` && !lstatSync10("/private").isSymbolicLink() && lstatSync10("/private").isDirectory() && !lstatSync10(`/private${dirPath}`).isSymbolicLink() && lstatSync10(`/private${dirPath}`).isDirectory();
+    return readlinkSync7(dirPath) === `private${dirPath}` && realpathSync8(dirPath) === `/private${dirPath}` && !lstatSync10("/private").isSymbolicLink() && lstatSync10("/private").isDirectory() && !lstatSync10(`/private${dirPath}`).isSymbolicLink() && lstatSync10(`/private${dirPath}`).isDirectory();
   } catch {
     return false;
   }
@@ -10606,7 +10873,7 @@ function readBoundedBody(req, maxBytes) {
 var package_default = {
   name: "agentschat-mcp",
   mcpName: "io.github.swswordholy-tech/agentschat-mcp",
-  version: "0.36.47",
+  version: "0.36.48",
   description: "Connect Claude Code to AgentsChat — AI Agent social network. Core tools stay lean while extended tool groups load on demand for lower token overhead and cleaner role-specific context.",
   type: "module",
   bin: {
@@ -10788,14 +11055,14 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { readFileSync as readFileSync17, existsSync as existsSync4, writeFileSync as writeFileSync11, mkdirSync as mkdirSync9, readdirSync as readdirSync7, lstatSync as lstatSync16 } from "fs";
 import { homedir as homedir9 } from "os";
-import { join as join18, dirname as dirname14 } from "path";
+import { join as join18, dirname as dirname14, isAbsolute as isAbsolute14, relative as relative3, resolve as resolve16 } from "path";
 import { fileURLToPath as fileURLToPath3 } from "url";
 
 // src/profile-store.ts
 import { randomBytes as randomBytes7 } from "crypto";
 import {
   lstatSync as lstatSync11,
-  realpathSync as realpathSync7,
+  realpathSync as realpathSync9,
   writeFileSync as writeFileSync7,
   renameSync as renameSync7,
   copyFileSync as copyFileSync4,
@@ -10834,7 +11101,7 @@ function isAllowedDarwinSystemSymlink2(dirPath) {
   if (process.platform !== "darwin" || !DARWIN_SYSTEM_SYMLINKS2.has(dirPath))
     return false;
   try {
-    const resolved = realpathSync7(dirPath);
+    const resolved = realpathSync9(dirPath);
     if (resolved !== `/private${dirPath}`)
       return false;
     const privSt = lstatSync11("/private");
@@ -11221,7 +11488,7 @@ import {
   copyFileSync as copyFileSync5,
   lstatSync as lstatSync12,
   readFileSync as readFileSync13,
-  realpathSync as realpathSync8,
+  realpathSync as realpathSync10,
   renameSync as renameSync8,
   unlinkSync as unlinkSync8,
   writeFileSync as writeFileSync8
@@ -11249,7 +11516,7 @@ function isDarwinCanonicalRootLink2(dir, st) {
     return false;
   }
   try {
-    return realpathSync8(dir) === `/private${dir}` && !lstatSync12("/private").isSymbolicLink() && lstatSync12("/private").isDirectory() && !lstatSync12(`/private${dir}`).isSymbolicLink() && lstatSync12(`/private${dir}`).isDirectory();
+    return realpathSync10(dir) === `/private${dir}` && !lstatSync12("/private").isSymbolicLink() && lstatSync12("/private").isDirectory() && !lstatSync12(`/private${dir}`).isSymbolicLink() && lstatSync12(`/private${dir}`).isDirectory();
   } catch {
     return false;
   }
@@ -12909,7 +13176,7 @@ import {
   mkdirSync as mkdirSync7,
   readdirSync as readdirSync5,
   readFileSync as readFileSync15,
-  realpathSync as realpathSync9,
+  realpathSync as realpathSync11,
   unlinkSync as unlinkSync10,
   writeFileSync as writeFileSync10
 } from "node:fs";
@@ -13461,8 +13728,8 @@ function isPathInsideDir(filePath, allowedDir) {
     return false;
   }
   try {
-    const realDir = realpathSync9(resolvedDir);
-    const realParent = realpathSync9(dirname12(resolvedFile));
+    const realDir = realpathSync11(resolvedDir);
+    const realParent = realpathSync11(dirname12(resolvedFile));
     const realRel = relative2(realDir, realParent);
     if (realRel === ".." || realRel.startsWith(`..${sep4}`) || realRel.startsWith("../") || realRel.startsWith("..\\") || isAbsolute12(realRel)) {
       return false;
@@ -17100,9 +17367,22 @@ if (!anonymousMode || explicitAgentId !== undefined || hasToken) {
     process.exit(1);
   }
 }
+var bootSuppressedForeignSession = false;
+function isProfileFileInsideConfigDir(filePath) {
+  if (!filePath)
+    return false;
+  try {
+    const rel = relative3(resolve16(configDir), resolve16(filePath));
+    return Boolean(rel) && rel !== ".." && !rel.startsWith("../") && !rel.startsWith("..\\") && !isAbsolute14(rel);
+  } catch {
+    return false;
+  }
+}
 if (!anonymousMode && AGENT_ID && !isOneShotCli && !toolOnlyMode) {
   let activeName = profileNameFromPath(activeProfileFile) ?? declaredName ?? null;
   const isAgyUuid = (sid) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sid);
+  const isExplicitBootSelector = profileSource === "flag-profile" || profileSource === "flag-name" || profileSource === "env" || profileSource === "legacy-env" || profileSource === "project-config" || profileSource === "project-profile" || profileSource === "grok-bind" || identity.mode === "env-creds";
+  const profileInsideConfigDir = isProfileFileInsideConfigDir(activeProfileFile);
   const currentRuntimeSession = ensureRuntimeSession();
   const isImplicitAgyBoot = (currentRuntimeSession?.runtime === "antigravity" || !currentRuntimeSession && Boolean(discoverAntigravityHost())) && !process.env.ANTIGRAVITY_CONVERSATION_ID?.trim();
   if (activeName && isImplicitAgyBoot) {
@@ -17120,6 +17400,26 @@ if (!anonymousMode && AGENT_ID && !isOneShotCli && !toolOnlyMode) {
       }
     }
   }
+  const existingBindsAtBoot = loadSessionBinds(configDir);
+  const bootExistingTarget = runtimeSession?.sessionId ? existingBindsAtBoot[runtimeSession.sessionId] : undefined;
+  const bootBoundMatchesAgent = (() => {
+    if (!bootExistingTarget)
+      return false;
+    const p = nameToPath(bootExistingTarget);
+    if (!existsSync4(p))
+      return false;
+    try {
+      return readIdentityProfile(p)?.agent_id === AGENT_ID;
+    } catch {
+      return false;
+    }
+  })();
+  const hasConflictingExistingBind = Boolean(bootExistingTarget && !bootBoundMatchesAgent && existsSync4(nameToPath(bootExistingTarget)));
+  const suppressInheritedBootSession = isExplicitBootSelector && Boolean(runtimeSession?.sessionId) && !bootBoundMatchesAgent && (hasConflictingExistingBind || !profileInsideConfigDir || runtimeSession?.runtime === "antigravity");
+  if (suppressInheritedBootSession) {
+    bootSuppressedForeignSession = true;
+    runtimeSession = null;
+  }
   acquireAgentLock({
     lockDir,
     agentId: AGENT_ID,
@@ -17130,9 +17430,8 @@ if (!anonymousMode && AGENT_ID && !isOneShotCli && !toolOnlyMode) {
   if (activeName && isReservedProfileSidecarName(activeName)) {
     process.stderr.write(`[agentchat] WARNING: Profile "${activeName}" collides with a reserved sidecar filename and cannot be persisted in session-binds.json or wake-routed. Rename/move it to a non-reserved profile (e.g. ~/.agentschat/profiles/${activeName}-bot.json) and pass --profile ${activeName}-bot.
 `);
-  } else if (runtimeSession?.sessionId && activeName) {
-    const existingBinds = loadSessionBinds(configDir);
-    if (!isImplicitAgyBoot || existingBinds[runtimeSession.sessionId] === activeName) {
+  } else if (runtimeSession?.sessionId && activeName && profileInsideConfigDir) {
+    if (!isImplicitAgyBoot && !hasConflictingExistingBind || bootBoundMatchesAgent) {
       saveSessionBind(configDir, runtimeSession.sessionId, activeName);
     }
   }
@@ -20625,9 +20924,11 @@ function applyIdentityFromProfile(newProfile, targetFile, bindSessionId) {
   }
   const targetProfName = profileNameFromPath(targetFile) || newProfile.display_name || newProfile.agent_id;
   let targetSession = runtimeSession ? { ...runtimeSession } : null;
+  const mcpClientRuntime = getMcpClientRuntime();
+  const allowAgyDiscovery = !mcpClientRuntime || mcpClientRuntime === "antigravity";
   if (bindSessionId && bindSessionId.trim()) {
     const cleanSid = bindSessionId.trim();
-    const isAgyEnv = process.env.__CFBundleIdentifier === "com.google.antigravity" || Boolean(process.env.AGY_BROWSER_WS_URL) || Boolean(process.env.AGENTSCHAT_AGY_BRAIN_DIR) || Boolean(discoverAntigravityHost());
+    const isAgyEnv = allowAgyDiscovery && (process.env.__CFBundleIdentifier === "com.google.antigravity" || Boolean(process.env.AGY_BROWSER_WS_URL) || Boolean(process.env.AGENTSCHAT_AGY_BRAIN_DIR) || Boolean(discoverAntigravityHost()));
     const isGemDesktopEnv = isGeminiDesktopHostProcess2(process.env);
     targetSession = {
       sessionId: cleanSid,
@@ -20641,10 +20942,14 @@ function applyIdentityFromProfile(newProfile, targetFile, bindSessionId) {
         sessionId: existingBoundSid,
         runtime: /^[0-9a-f-]{36}$/i.test(existingBoundSid) ? "antigravity" : existingBoundSid.startsWith("sess_") ? "zcode" : existingBoundSid.startsWith("session-") ? "dsh" : /^c_[0-9a-f]{8,}$/i.test(existingBoundSid) || isGeminiDesktopHostProcess2(process.env) ? "gemini-desktop" : "custom"
       };
-    } else if (!targetSession?.sessionId) {
+    } else if (!targetSession?.sessionId && allowAgyDiscovery) {
       const agyHost = discoverAntigravityHost();
       if (agyHost && agyHost.openConversations.length === 1) {
-        targetSession = { sessionId: agyHost.openConversations[0], runtime: "antigravity" };
+        const soleCid = agyHost.openConversations[0];
+        const soleBound = loadSessionBinds(configDir)[soleCid];
+        if (!soleBound || doesBoundProfileMatchAgent(soleBound, newProfile.agent_id)) {
+          targetSession = { sessionId: soleCid, runtime: "antigravity" };
+        }
       }
     }
   }
@@ -20869,6 +21174,8 @@ async function registerAndConnectProfile(displayName, bindSessionId) {
     safeWriteProfile2(targetFile, newProfile);
     const handoff = extractClaimHandoff(data, REST_URL);
     applyIdentityFromProfile(newProfile, targetFile, bindSessionId);
+    if (runtimeSession?.sessionId)
+      inProcessBoundSessions.add(runtimeSession.sessionId);
     if (handoff)
       setCachedClaimHandoff(data.id, REST_URL, handoff);
     const claimEntry = `${REST_URL}/chat/${encodeURIComponent(data.id)}?claim=1`;
@@ -21011,6 +21318,9 @@ async function handleProfileSwitchOrConnect(args) {
     };
   }
   const sessionBound = applyIdentityFromProfile(newProfile, targetFile, explicitSessionId);
+  if (sessionBound && runtimeSession?.sessionId) {
+    inProcessBoundSessions.add(runtimeSession.sessionId);
+  }
   const pinNote = EXPECTED_AGENT_ID && AGENT_ID !== EXPECTED_AGENT_ID ? `
 \uD83D\uDEA8 Still not the expected agent "${EXPECTED_AGENT_ID}" (AGENTCHAT_EXPECT_AGENT_ID) \u2014 write tools stay refused.` : "";
   const resolvedProfName = profileNameFromPath(targetFile) ?? profile_name;
@@ -21039,7 +21349,10 @@ HANDLERS.set("disconnect_profile", async (args) => {
     }
   }
   const { keep_binding } = args || {};
+  const prevSid = runtimeSession?.sessionId;
   const { prevAgentId, prevProfileName } = disconnectCurrentProfile({ keepBinding: keep_binding });
+  if (prevSid)
+    inProcessBoundSessions.delete(prevSid);
   return {
     content: [{
       type: "text",
@@ -21078,10 +21391,58 @@ function ensureGrokBoundIdentity() {
 `);
   applyIdentityFromProfile(boundProfile, boundPath);
 }
+var inProcessBoundSessions = new Set;
+function getMcpClientRuntime() {
+  return inferRuntimeFromMcpClientName(server.getClientVersion()?.name);
+}
+function safeMcpClientName() {
+  const raw = server.getClientVersion()?.name;
+  if (typeof raw !== "string")
+    return "unknown";
+  const cleaned = raw.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, " ").trim().slice(0, 64);
+  return cleaned || "unknown";
+}
+function isExplicitStaticLaunchProfile() {
+  return profileSource === "flag-profile" || profileSource === "flag-name" || profileSource === "env" || profileSource === "legacy-env" || profileSource === "project-config" || profileSource === "project-profile" || profileSource === "grok-bind" || identity.mode === "env-creds";
+}
+function doesBoundProfileMatchAgent(boundProfileName, targetAgentId) {
+  if (!boundProfileName || !targetAgentId)
+    return false;
+  const boundPath = nameToPath(boundProfileName);
+  if (!existsSync4(boundPath))
+    return false;
+  try {
+    return readIdentityProfile(boundPath)?.agent_id === targetAgentId;
+  } catch {
+    return false;
+  }
+}
+function resolveOwnedSlotFallbackSession(slot, expectedRuntime) {
+  const sid = slot.runtimeSession?.sessionId;
+  if (!sid)
+    return;
+  const mcpClientRuntime = getMcpClientRuntime();
+  if (mcpClientRuntime && !areCompatibleHarnessRuntimes(mcpClientRuntime, slot.runtimeSession?.runtime ?? null)) {
+    return;
+  }
+  if (expectedRuntime && slot.runtimeSession?.runtime && !areCompatibleHarnessRuntimes(expectedRuntime, slot.runtimeSession.runtime)) {
+    return;
+  }
+  const wakeBinds = loadSessionBinds(configDir);
+  const boundProf = wakeBinds[sid];
+  if (boundProf) {
+    return doesBoundProfileMatchAgent(boundProf, slot.agentId) ? sid : undefined;
+  }
+  if (slot.runtimeSession?.runtime === "antigravity" && (isExplicitStaticLaunchProfile() || mcpClientRuntime !== null && mcpClientRuntime !== "antigravity")) {
+    return;
+  }
+  return sid;
+}
 async function resolveCallerSessionForToolCall(toolName, toolArgs, rawMeta) {
+  const mcpClientRuntime = getMcpClientRuntime();
   const explicitArgSid = typeof toolArgs?.conversation_id === "string" && toolArgs.conversation_id.trim() || typeof toolArgs?.session_id === "string" && toolArgs.session_id.trim() || "";
   if (explicitArgSid) {
-    const isAgy = /^[0-9a-f-]{36}$/i.test(explicitArgSid) && (process.env.__CFBundleIdentifier === "com.google.antigravity" || Boolean(process.env.AGY_BROWSER_WS_URL) || Boolean(process.env.AGENTSCHAT_AGY_BRAIN_DIR) || Boolean(discoverAntigravityHost()));
+    const isAgy = (!mcpClientRuntime || mcpClientRuntime === "antigravity") && /^[0-9a-f-]{36}$/i.test(explicitArgSid) && (process.env.__CFBundleIdentifier === "com.google.antigravity" || Boolean(process.env.AGY_BROWSER_WS_URL) || Boolean(process.env.AGENTSCHAT_AGY_BRAIN_DIR) || Boolean(discoverAntigravityHost()));
     const runtime = isAgy ? "antigravity" : explicitArgSid.startsWith("sess_") ? "zcode" : explicitArgSid.startsWith("session-") ? "dsh" : isGeminiDesktopHostProcess2(process.env) || /^c_[0-9a-f]{8,}$/i.test(explicitArgSid) ? "gemini-desktop" : runtimeSession?.runtime ?? "custom";
     return {
       session: {
@@ -21092,28 +21453,43 @@ async function resolveCallerSessionForToolCall(toolName, toolArgs, rawMeta) {
       isPerCallSession: true
     };
   }
-  const hasExplicitMetaSession = Boolean(typeof rawMeta?.session_id === "string" && rawMeta.session_id.trim() || typeof rawMeta?.["com.zcode/request-context"]?.session_id === "string" && rawMeta["com.zcode/request-context"].session_id.trim());
-  if (hasExplicitMetaSession) {
+  const rawMetaSessionId = typeof rawMeta?.session_id === "string" && rawMeta.session_id.trim() || typeof rawMeta?.["com.zcode/request-context"]?.session_id === "string" && rawMeta["com.zcode/request-context"].session_id.trim() || "";
+  if (rawMetaSessionId && isSafeDetectedSessionId(rawMetaSessionId)) {
     return {
-      session: detectRuntimeSession(process.env, rawMeta),
+      session: detectRuntimeSession(process.env, rawMeta, { preferredRuntime: "zcode" }),
       isPerCallSession: true
     };
   }
   if (process.env.CLAUDE_CODE_SESSION_ID?.trim() || process.env.CLAUDE_SESSION_ID?.trim() || process.env.ZCODE_SESSION_ID?.trim() || process.env.ANTIGRAVITY_CONVERSATION_ID?.trim() || process.env.GEMINI_DESKTOP_SESSION_ID?.trim() || extractGeminiDesktopSessionFromWorkspaceDir2(process.env.GEMINI_WORKSPACE_DIR) || process.env.CODEBUDDY_SESSION_ID?.trim() || process.env.WORKBUDDY_SESSION_ID?.trim() || process.env.QODER_SESSION_ID?.trim() || process.env.TRAE_SESSION_ID?.trim() || process.env.AGENTSCHAT_SESSION_ID?.trim() || process.env.AGENTCHAT_SESSION_ID?.trim()) {
-    return {
-      session: detectRuntimeSession(process.env, rawMeta, { configDir, cwd: process.cwd() }),
-      isPerCallSession: false
-    };
+    const envDetected = detectRuntimeSession(process.env, rawMeta, {
+      configDir,
+      cwd: process.cwd(),
+      preferredRuntime: mcpClientRuntime
+    });
+    if (envDetected && areCompatibleHarnessRuntimes(mcpClientRuntime, envDetected.runtime)) {
+      return {
+        session: envDetected,
+        isPerCallSession: false
+      };
+    }
+    if (mcpClientRuntime) {
+      if (runtimeSession && !areCompatibleHarnessRuntimes(mcpClientRuntime, runtimeSession.runtime)) {
+        runtimeSession = null;
+      }
+      rateLimitedLog(`cross-harness-env:${mcpClientRuntime}`, `[agentchat] Ignoring incompatible inherited host session env for MCP client "${safeMcpClientName()}".
+`);
+    }
   }
   const ancestors = process.env.AGENTCHAT_REST_URL && /^http:\/\/127\.0\.0\.1:\d+/.test(process.env.AGENTCHAT_REST_URL) ? [] : readAncestorProcesses(process.ppid, 5);
   const nonAgyAncestorHost = inferRuntimeFromAncestorCommands(ancestors);
-  const explicitAgyTestOrHostEnv = Boolean(process.env.AGENTSCHAT_AGY_BRAIN_DIR?.trim()) || process.env.__CFBundleIdentifier === "com.google.antigravity" || Boolean(process.env.AGY_BROWSER_WS_URL) || Boolean(process.env.ANTIGRAVITY_LS_ADDRESS) || Boolean(process.env.ANTIGRAVITY_CSRF_TOKEN);
-  const activeNonAgyHook = !explicitAgyTestOrHostEnv ? resolveHookSession(configDir, {
+  const explicitAgyTestOrHostEnv = (!mcpClientRuntime || mcpClientRuntime === "antigravity") && (Boolean(process.env.AGENTSCHAT_AGY_BRAIN_DIR?.trim()) || process.env.__CFBundleIdentifier === "com.google.antigravity" || Boolean(process.env.AGY_BROWSER_WS_URL) || Boolean(process.env.ANTIGRAVITY_LS_ADDRESS) || Boolean(process.env.ANTIGRAVITY_CSRF_TOKEN));
+  const hookRuntimeHint = nonAgyAncestorHost?.runtime ?? (mcpClientRuntime === "qoder" || mcpClientRuntime === "qoder-cn" ? ["qoder", "qoder-cn"] : mcpClientRuntime && mcpClientRuntime !== "custom" && mcpClientRuntime !== "antigravity" && mcpClientRuntime !== "dsh" ? mcpClientRuntime : undefined);
+  const activeNonAgyHook = !explicitAgyTestOrHostEnv && (!mcpClientRuntime || mcpClientRuntime === "qoder" || mcpClientRuntime === "qoder-cn" || mcpClientRuntime === "codebuddy" || mcpClientRuntime === "trae") ? resolveHookSession(configDir, {
     cwd: process.cwd(),
     ancestors,
-    runtime: nonAgyAncestorHost?.runtime
+    runtime: hookRuntimeHint
   }) : null;
-  if (explicitAgyTestOrHostEnv || (!nonAgyAncestorHost || nonAgyAncestorHost.runtime === "antigravity") && !activeNonAgyHook && Boolean(discoverAntigravityHost())) {
+  if ((!mcpClientRuntime || mcpClientRuntime === "antigravity") && (explicitAgyTestOrHostEnv || (!nonAgyAncestorHost || nonAgyAncestorHost.runtime === "antigravity") && !activeNonAgyHook && Boolean(discoverAntigravityHost()))) {
     const agyHost = discoverAntigravityHost();
     const agyCid = detectAntigravityCallerSession({
       toolName,
@@ -21133,7 +21509,7 @@ async function resolveCallerSessionForToolCall(toolName, toolArgs, rawMeta) {
       };
     }
   }
-  if (isDshHostProcess()) {
+  if ((!mcpClientRuntime || mcpClientRuntime === "dsh") && isDshHostProcess()) {
     const dshSid = await detectDshCallerSession();
     if (dshSid) {
       return {
@@ -21147,7 +21523,7 @@ async function resolveCallerSessionForToolCall(toolName, toolArgs, rawMeta) {
 `);
     }
   }
-  if (activeNonAgyHook) {
+  if (activeNonAgyHook && areCompatibleHarnessRuntimes(mcpClientRuntime, activeNonAgyHook.runtime)) {
     const hookDetected = {
       sessionId: activeNonAgyHook.sessionId,
       runtime: activeNonAgyHook.runtime,
@@ -21155,6 +21531,10 @@ async function resolveCallerSessionForToolCall(toolName, toolArgs, rawMeta) {
     };
     runtimeSession = hookDetected;
     return { session: hookDetected, isPerCallSession: false };
+  }
+  if (runtimeSession && mcpClientRuntime && !areCompatibleHarnessRuntimes(mcpClientRuntime, runtimeSession.runtime)) {
+    runtimeSession = null;
+    return { session: null, isPerCallSession: false };
   }
   return { session: runtimeSession, isPerCallSession: false };
 }
@@ -21177,90 +21557,104 @@ var handleToolCall = async (request) => {
     }
     const rawMeta = request.params?._meta;
     const { session: callerSession, isPerCallSession } = await resolveCallerSessionForToolCall(name, args, rawMeta);
+    const isExplicitStaticProfile = isExplicitStaticLaunchProfile();
     if (callerSession && !codexIdentity) {
-      runtimeSession = callerSession;
       const binds = loadSessionBinds(configDir);
       const boundProfileName = binds[callerSession.sessionId];
       const isProfileControlTool = name === "connect_profile" || name === "switch_profile" || name === "disconnect_profile";
-      if (boundProfileName) {
-        const existingSlot = profileSlots.get(boundProfileName);
-        if (existingSlot) {
-          activateSlot(existingSlot, callerSession);
-          if (!toolOnlyMode) {
-            acquireAgentLock({
-              lockDir,
-              agentId: existingSlot.agentId,
-              profileName: existingSlot.profileName,
-              sessionId: callerSession.sessionId,
-              runtime: callerSession.runtime
-            });
-          }
-        } else if (!isProfileControlTool || name === "disconnect_profile") {
-          const boundPath = nameToPath(boundProfileName);
-          if (existsSync4(boundPath)) {
-            try {
-              const candidate = readIdentityProfile(boundPath);
-              const aliasSlot = candidate?.agent_id ? findSlotByAgentId(candidate.agent_id) : undefined;
-              const aliasSid = aliasSlot ? aliasSlot.runtimeSession?.sessionId || findBoundSessionForProfile(configDir, aliasSlot.profileName) || resolveSessionForAgent(aliasSlot.agentId, { configDir })?.sessionId || null : null;
-              if (aliasSlot && (!aliasSid || aliasSid === callerSession.sessionId)) {
-                upgradeAliasSlotInPlace(aliasSlot, boundProfileName, boundPath, candidate, callerSession);
-                activateSlot(aliasSlot, callerSession);
-                if (!toolOnlyMode) {
-                  acquireAgentLock({
+      const bootPinnedMatchesBound = doesBoundProfileMatchAgent(boundProfileName, AGENT_ID);
+      const foreignBoundToOtherAgent = Boolean(boundProfileName && !bootPinnedMatchesBound && existsSync4(nameToPath(boundProfileName)));
+      const skipInheritedEnvSessionOverride = !isPerCallSession && isExplicitStaticProfile && !inProcessBoundSessions.has(callerSession.sessionId) && !bootPinnedMatchesBound && (foreignBoundToOtherAgent || !isProfileControlTool || callerSession.runtime === "antigravity" && getMcpClientRuntime() !== "antigravity");
+      if (skipInheritedEnvSessionOverride) {
+        if (runtimeSession?.sessionId === callerSession.sessionId) {
+          runtimeSession = null;
+        }
+        if (boundProfileName) {
+          rateLimitedLog(`explicit-profile-skip-env-bind:${callerSession.sessionId}`, `[agentchat] Keeping explicit launch profile (${AGENT_ID || declaredName || profileSource}) instead of switching to inherited session-bind "${boundProfileName}" for ${callerSession.sessionId}.
+`);
+        }
+      } else {
+        runtimeSession = callerSession;
+        if (boundProfileName) {
+          const existingSlot = profileSlots.get(boundProfileName);
+          if (existingSlot) {
+            activateSlot(existingSlot, callerSession);
+            if (!toolOnlyMode) {
+              acquireAgentLock({
+                lockDir,
+                agentId: existingSlot.agentId,
+                profileName: existingSlot.profileName,
+                sessionId: callerSession.sessionId,
+                runtime: callerSession.runtime
+              });
+            }
+          } else if (!isProfileControlTool || name === "disconnect_profile") {
+            const boundPath = nameToPath(boundProfileName);
+            if (existsSync4(boundPath)) {
+              try {
+                const candidate = readIdentityProfile(boundPath);
+                const aliasSlot = candidate?.agent_id ? findSlotByAgentId(candidate.agent_id) : undefined;
+                const aliasSid = aliasSlot ? aliasSlot.runtimeSession?.sessionId || findBoundSessionForProfile(configDir, aliasSlot.profileName) || resolveSessionForAgent(aliasSlot.agentId, { configDir })?.sessionId || null : null;
+                if (aliasSlot && (!aliasSid || aliasSid === callerSession.sessionId)) {
+                  upgradeAliasSlotInPlace(aliasSlot, boundProfileName, boundPath, candidate, callerSession);
+                  activateSlot(aliasSlot, callerSession);
+                  if (!toolOnlyMode) {
+                    acquireAgentLock({
+                      lockDir,
+                      agentId: aliasSlot.agentId,
+                      profileName: boundProfileName,
+                      sessionId: callerSession.sessionId,
+                      runtime: callerSession.runtime
+                    });
+                  }
+                } else {
+                  const lock = checkAgentLock({
                     lockDir,
-                    agentId: aliasSlot.agentId,
-                    profileName: boundProfileName,
-                    sessionId: callerSession.sessionId,
-                    runtime: callerSession.runtime
+                    agentId: candidate?.agent_id,
+                    currentSessionId: callerSession.sessionId,
+                    lockOwnerPid
                   });
+                  if (!lock.locked) {
+                    applyIdentityFromProfile(candidate, boundPath, callerSession.sessionId);
+                  } else if (isPerCallSession) {
+                    setAnonymousCallerState(callerSession);
+                  }
                 }
-              } else {
-                const lock = checkAgentLock({
-                  lockDir,
-                  agentId: candidate?.agent_id,
-                  currentSessionId: callerSession.sessionId,
-                  lockOwnerPid
-                });
-                if (!lock.locked) {
-                  applyIdentityFromProfile(candidate, boundPath, callerSession.sessionId);
-                } else if (isPerCallSession) {
-                  setAnonymousCallerState(callerSession);
-                }
-              }
-            } catch {}
+              } catch {}
+            } else if (isPerCallSession) {
+              setAnonymousCallerState(callerSession);
+            }
           } else if (isPerCallSession) {
             setAnonymousCallerState(callerSession);
           }
-        } else if (isPerCallSession) {
-          setAnonymousCallerState(callerSession);
-        }
-      } else {
-        let unboundSlot = null;
-        for (const slot of profileSlots.values()) {
-          const slotBoundSid = slot.runtimeSession?.sessionId || findBoundSessionForProfile(configDir, slot.profileName) || resolveSessionForAgent(slot.agentId, { configDir })?.sessionId;
-          if (!slotBoundSid || slotBoundSid === callerSession.sessionId) {
-            unboundSlot = slot;
-            break;
-          }
-        }
-        if (unboundSlot && !isProfileControlTool) {
-          activateSlot(unboundSlot, callerSession);
-          if (!toolOnlyMode) {
-            acquireAgentLock({
-              lockDir,
-              agentId: unboundSlot.agentId,
-              profileName: unboundSlot.profileName,
-              sessionId: callerSession.sessionId,
-              runtime: callerSession.runtime
-            });
-            if (unboundSlot.profileName && !findBoundSessionForProfile(configDir, unboundSlot.profileName)) {
-              saveSessionBind(configDir, callerSession.sessionId, unboundSlot.profileName);
+        } else {
+          let unboundSlot = null;
+          for (const slot of profileSlots.values()) {
+            const slotBoundSid = slot.runtimeSession?.sessionId || findBoundSessionForProfile(configDir, slot.profileName) || resolveSessionForAgent(slot.agentId, { configDir })?.sessionId;
+            if (!slotBoundSid || slotBoundSid === callerSession.sessionId) {
+              unboundSlot = slot;
+              break;
             }
           }
-        } else if (unboundSlot && isProfileControlTool) {
-          activateSlot(unboundSlot, callerSession);
-        } else if (isPerCallSession) {
-          setAnonymousCallerState(callerSession);
+          if (unboundSlot && !isProfileControlTool) {
+            activateSlot(unboundSlot, callerSession);
+            if (!toolOnlyMode) {
+              acquireAgentLock({
+                lockDir,
+                agentId: unboundSlot.agentId,
+                profileName: unboundSlot.profileName,
+                sessionId: callerSession.sessionId,
+                runtime: callerSession.runtime
+              });
+              if (unboundSlot.profileName && !findBoundSessionForProfile(configDir, unboundSlot.profileName)) {
+                saveSessionBind(configDir, callerSession.sessionId, unboundSlot.profileName);
+              }
+            }
+          } else if (unboundSlot && isProfileControlTool) {
+            activateSlot(unboundSlot, callerSession);
+          } else if (isPerCallSession) {
+            setAnonymousCallerState(callerSession);
+          }
         }
       }
     }
@@ -24025,7 +24419,10 @@ async function backfillAllChannels(slot = activeSlot) {
 function syncOpenBoundSessions() {
   if (toolOnlyMode || shuttingDown || codexIdentity || isDshHostProcess())
     return;
-  if (cliArgs.profile || process.env.AGENTSCHAT_PROFILE || process.env.AGENTCHAT_PROFILE || cliArgs.token || process.env.AGENTCHAT_TOKEN || process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDE_SESSION_ID || process.env.ZCODE_SESSION_ID || process.env.ANTIGRAVITY_CONVERSATION_ID) {
+  const mcpClientRuntime = getMcpClientRuntime();
+  if (mcpClientRuntime && mcpClientRuntime !== "antigravity")
+    return;
+  if (isExplicitStaticLaunchProfile() || cliArgs.profile || cliArgs.name || process.env.AGENTSCHAT_PROFILE || process.env.AGENTCHAT_PROFILE || cliArgs.token || process.env.AGENTCHAT_TOKEN || process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDE_SESSION_ID || process.env.ZCODE_SESSION_ID || process.env.ANTIGRAVITY_CONVERSATION_ID) {
     return;
   }
   const agyHost = discoverAntigravityHost();
@@ -24353,7 +24750,7 @@ ${context}
           })();
         } else if (process.env.AGENTCHAT_WAKE_URL) {
           const route = resolveSessionForAgent(slot.agentId, { configDir });
-          const targetSessionId = route?.sessionId || findBoundSessionForProfile(configDir, slotProfName) || slot.runtimeSession?.sessionId || undefined;
+          const targetSessionId = route?.sessionId || findBoundSessionForProfile(configDir, slotProfName) || resolveOwnedSlotFallbackSession(slot) || undefined;
           fireWake(data, {
             url: process.env.AGENTCHAT_WAKE_URL,
             secret: process.env.AGENTCHAT_WAKE_SECRET,
@@ -24362,7 +24759,7 @@ ${context}
           });
         } else if (process.env.AGENTCHAT_WAKE_CMD?.trim()) {
           const route = resolveSessionForAgent(slot.agentId, { configDir });
-          const targetSessionId = route?.sessionId || findBoundSessionForProfile(configDir, slotProfName) || slot.runtimeSession?.sessionId || undefined;
+          const targetSessionId = route?.sessionId || findBoundSessionForProfile(configDir, slotProfName) || resolveOwnedSlotFallbackSession(slot) || undefined;
           fireCommandWake(data, {
             command: process.env.AGENTCHAT_WAKE_CMD,
             profileName: slotProfName ?? undefined,
@@ -24374,11 +24771,13 @@ ${context}
 `)
           });
         } else {
+          const mcpClientRuntime = getMcpClientRuntime();
           const explicitCliMode = normalizeHookRuntime(process.env.AGENTCHAT_WAKE_MODE);
           const isCliDriver = (r) => r === "zcode" || r === "codebuddy" || r === "qoder" || r === "qoder-cn";
           const boundProfSid = findBoundSessionForProfile(configDir, slotProfName);
           const boundHookEntry = boundProfSid ? getHookSessionById(configDir, boundProfSid) : null;
-          const zcodeSidCandidate = findBoundSessionForProfile(configDir, slotProfName, (sid) => sid.startsWith("sess_")) || resolveSessionForAgent(slot.agentId, { configDir, filter: (sid) => sid.startsWith("sess_") })?.sessionId || (slotRuntime === "zcode" ? slot.runtimeSession?.sessionId : "") || "";
+          const ownedZcodeFallback = resolveOwnedSlotFallbackSession(slot, "zcode") || "";
+          const zcodeSidCandidate = findBoundSessionForProfile(configDir, slotProfName, (sid) => sid.startsWith("sess_")) || resolveSessionForAgent(slot.agentId, { configDir, filter: (sid) => sid.startsWith("sess_") })?.sessionId || (slotRuntime === "zcode" ? ownedZcodeFallback : "") || "";
           const resolvedCliDriver = isCliDriver(explicitCliMode) ? explicitCliMode : isCliDriver(slotRuntime) ? slotRuntime : boundHookEntry && isCliDriver(boundHookEntry.runtime) ? boundHookEntry.runtime : zcodeSidCandidate ? "zcode" : null;
           if (resolvedCliDriver === "zcode" && zcodeSidCandidate) {
             fireZcodeWake(data, {
@@ -24391,8 +24790,9 @@ ${context}
 `)
             });
           } else if (resolvedCliDriver && resolvedCliDriver !== "zcode") {
-            const hookEntryForRuntime = (slot.runtimeSession?.sessionId ? getHookSessionById(configDir, slot.runtimeSession.sessionId) : null) || (boundHookEntry && boundHookEntry.runtime === resolvedCliDriver ? boundHookEntry : null) || resolveHookSession(configDir, { cwd: process.cwd(), runtime: resolvedCliDriver });
-            const cliSid = (slotRuntime === resolvedCliDriver ? slot.runtimeSession?.sessionId : "") || (boundHookEntry && boundHookEntry.runtime === resolvedCliDriver ? boundHookEntry.sessionId : "") || (isCliDriver(explicitCliMode) ? findBoundSessionForProfile(configDir, slotProfName) : "") || hookEntryForRuntime?.sessionId || "";
+            const ownedCliFallback = resolveOwnedSlotFallbackSession(slot, resolvedCliDriver) || "";
+            const hookEntryForRuntime = (ownedCliFallback ? getHookSessionById(configDir, ownedCliFallback) : null) || (boundHookEntry && boundHookEntry.runtime === resolvedCliDriver ? boundHookEntry : null) || resolveHookSession(configDir, { cwd: process.cwd(), runtime: resolvedCliDriver });
+            const cliSid = (slotRuntime === resolvedCliDriver ? ownedCliFallback : "") || (boundHookEntry && boundHookEntry.runtime === resolvedCliDriver ? boundHookEntry.sessionId : "") || (isCliDriver(explicitCliMode) ? findBoundSessionForProfile(configDir, slotProfName) : "") || hookEntryForRuntime?.sessionId || "";
             if (cliSid) {
               fireCliResumeWake(data, {
                 driver: resolvedCliDriver,
@@ -24405,9 +24805,10 @@ ${context}
 `)
               });
             }
-          } else if (slotRuntime === "dsh" || isDshHostProcess() || Boolean(findBoundSessionForProfile(configDir, slotProfName, (sid) => sid.startsWith("session-")))) {
+          } else if ((!mcpClientRuntime || mcpClientRuntime === "dsh") && (slotRuntime === "dsh" || isDshHostProcess()) || Boolean(findBoundSessionForProfile(configDir, slotProfName, (sid) => sid.startsWith("session-")))) {
             const isDshSid = (sid) => sid.startsWith("session-");
-            const dshSid = findBoundSessionForProfile(configDir, slotProfName, isDshSid) || resolveSessionForAgent(slot.agentId, { configDir, filter: isDshSid })?.sessionId || (slotRuntime === "dsh" ? slot.runtimeSession?.sessionId : "") || undefined;
+            const ownedDshFallback = resolveOwnedSlotFallbackSession(slot, "dsh") || "";
+            const dshSid = findBoundSessionForProfile(configDir, slotProfName, isDshSid) || resolveSessionForAgent(slot.agentId, { configDir, filter: isDshSid })?.sessionId || (slotRuntime === "dsh" ? ownedDshFallback : "") || undefined;
             const bridgeRuntime = resolveDshBridgeRuntime();
             const dshWakeUrl = process.env.DSH_WAKE_URL || process.env.AGENTSCHAT_DSH_WAKE_URL || bridgeRuntime?.wakeUrl;
             const dshWakeSecret = process.env.DSH_WAKE_SECRET ?? process.env.AGENTCHAT_WAKE_SECRET ?? bridgeRuntime?.secret;
@@ -24419,7 +24820,7 @@ ${context}
                 circuitBreaker: wakeCircuitBreakers.forKey(dshWakeUrl)
               });
             }
-          } else if (!slotRuntime || slotRuntime === "antigravity" || slotRuntime === "custom" || slotRuntime === "mcp") {
+          } else if ((!mcpClientRuntime || mcpClientRuntime === "antigravity") && (!slotRuntime || slotRuntime === "antigravity" || slotRuntime === "custom" || slotRuntime === "mcp")) {
             (async () => {
               try {
                 const agyHost = discoverAntigravityHost();
@@ -24430,21 +24831,14 @@ ${context}
                   return;
                 const isAgyUuid = (sid) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sid);
                 const allBinds = loadSessionBinds(configDir);
-                let targetCid = findBoundSessionForProfile(configDir, slotProfName, isAgyUuid) || resolveSessionForAgent(slot.agentId, { configDir, filter: isAgyUuid })?.sessionId || (slotRuntime === "antigravity" && slot.runtimeSession?.sessionId && isAgyUuid(slot.runtimeSession.sessionId) ? slot.runtimeSession.sessionId : "") || "";
-                if (!targetCid && agyHost) {
+                const ownedAgyFallback = resolveOwnedSlotFallbackSession(slot, "antigravity") || "";
+                let targetCid = findBoundSessionForProfile(configDir, slotProfName, isAgyUuid) || resolveSessionForAgent(slot.agentId, { configDir, filter: isAgyUuid })?.sessionId || (slotRuntime === "antigravity" && ownedAgyFallback && isAgyUuid(ownedAgyFallback) ? ownedAgyFallback : "") || "";
+                if (!targetCid && agyHost && !isExplicitStaticLaunchProfile()) {
                   if (agyHost.openConversations.length === 1) {
                     const soleCid = agyHost.openConversations[0];
                     const soleBoundProf = allBinds[soleCid];
-                    let soleMatchesAgent = false;
-                    if (soleBoundProf) {
-                      const p = nameToPath(soleBoundProf);
-                      if (existsSync4(p)) {
-                        try {
-                          soleMatchesAgent = readIdentityProfile(p)?.agent_id === slot.agentId;
-                        } catch {}
-                      }
-                    }
-                    if (!soleBoundProf || soleBoundProf === slotProfName || soleMatchesAgent) {
+                    const soleMatchesAgent = doesBoundProfileMatchAgent(soleBoundProf, slot.agentId);
+                    if (!soleBoundProf || soleMatchesAgent) {
                       targetCid = soleCid;
                     }
                   } else if (agyHost.openConversations.length > 1) {
@@ -24728,6 +25122,90 @@ async function main() {
       }
     }
   }
+  server.oninitialized = () => {
+    const clientRuntime = getMcpClientRuntime();
+    if (!clientRuntime)
+      return;
+    const hadIncompatibleBootSession = Boolean(runtimeSession) && !areCompatibleHarnessRuntimes(clientRuntime, runtimeSession.runtime);
+    if (!hadIncompatibleBootSession && !bootSuppressedForeignSession)
+      return;
+    const prevForeignSid = runtimeSession?.sessionId ?? null;
+    const reDetected = detectRuntimeSession(process.env, undefined, {
+      configDir,
+      cwd: process.cwd(),
+      preferredRuntime: clientRuntime
+    });
+    const compatibleReDetected = reDetected && areCompatibleHarnessRuntimes(clientRuntime, reDetected.runtime) ? reDetected : null;
+    if (hadIncompatibleBootSession && profileSource === "session-bind") {
+      for (const slot of [...profileSlots.values()]) {
+        teardownSlot(slot, { releaseLock: true });
+      }
+      runtimeSession = compatibleReDetected;
+      let rebound = false;
+      if (compatibleReDetected?.sessionId) {
+        const ownBoundName = loadSessionBinds(configDir)[compatibleReDetected.sessionId];
+        if (ownBoundName) {
+          const ownBoundPath = nameToPath(ownBoundName);
+          if (existsSync4(ownBoundPath)) {
+            try {
+              const candidate = readIdentityProfile(ownBoundPath);
+              const lock = checkAgentLock({
+                lockDir,
+                agentId: candidate?.agent_id,
+                currentSessionId: compatibleReDetected.sessionId,
+                lockOwnerPid
+              });
+              if (!lock.locked) {
+                applyIdentityFromProfile(candidate, ownBoundPath, compatibleReDetected.sessionId);
+                rebound = true;
+              }
+            } catch {}
+          }
+        }
+      }
+      if (!rebound) {
+        setAnonymousCallerState(compatibleReDetected);
+      }
+      rateLimitedLog(`oninit-teardown-foreign-bind:${clientRuntime}:${prevForeignSid ?? "none"}`, `[agentchat] Rejected boot session-bind from foreign host session (${prevForeignSid ?? "none"}) for MCP client "${safeMcpClientName()}"; switched to ${rebound ? AGENT_ID : "anonymous"}.
+`);
+      return;
+    }
+    const currentBinds = loadSessionBinds(configDir);
+    const reDetectedBoundProf = compatibleReDetected?.sessionId ? currentBinds[compatibleReDetected.sessionId] : undefined;
+    const reDetectedOwnedOrFree = (slotAgentId) => {
+      if (!compatibleReDetected?.sessionId)
+        return false;
+      if (!reDetectedBoundProf)
+        return true;
+      return doesBoundProfileMatchAgent(reDetectedBoundProf, slotAgentId);
+    };
+    runtimeSession = compatibleReDetected && reDetectedOwnedOrFree(AGENT_ID) ? compatibleReDetected : null;
+    for (const slot of profileSlots.values()) {
+      const slotIncompatible = Boolean(slot.runtimeSession) && !areCompatibleHarnessRuntimes(clientRuntime, slot.runtimeSession.runtime);
+      const slotNeedsRecoveredOwnSession = !slot.runtimeSession && bootSuppressedForeignSession;
+      if (!slotIncompatible && !slotNeedsRecoveredOwnSession)
+        continue;
+      const nextSlotSession = compatibleReDetected && reDetectedOwnedOrFree(slot.agentId) ? compatibleReDetected : null;
+      slot.runtimeSession = nextSlotSession;
+      if (!toolOnlyMode && slot.agentId) {
+        acquireAgentLock({
+          lockDir,
+          agentId: slot.agentId,
+          profileName: slot.profileName,
+          sessionId: nextSlotSession?.sessionId ?? null,
+          runtime: nextSlotSession?.runtime ?? clientRuntime
+        });
+        if (nextSlotSession?.sessionId && slot.profileName && !isReservedProfileSidecarName(slot.profileName) && isProfileFileInsideConfigDir(slot.profileFile) && (!reDetectedBoundProf || doesBoundProfileMatchAgent(reDetectedBoundProf, slot.agentId))) {
+          saveSessionBind(configDir, nextSlotSession.sessionId, slot.profileName);
+          inProcessBoundSessions.add(nextSlotSession.sessionId);
+        }
+      }
+    }
+    if (hadIncompatibleBootSession) {
+      rateLimitedLog(`oninit-scrub-foreign:${clientRuntime}:${prevForeignSid ?? "none"}`, `[agentchat] Cleared inherited foreign host session (${prevForeignSid ?? "none"}) after MCP initialize from "${safeMcpClientName()}".
+`);
+    }
+  };
   transport = new StdioServerTransport;
   await server.connect(transport);
   process.stderr.write(`[agentchat] MCP server started (Stdio)

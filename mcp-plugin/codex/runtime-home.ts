@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, accessSync, constants, lstatSync, readlinkSync, realpathSync, symlinkSync, linkSync, statSync, type Stats } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, accessSync, constants, lstatSync, readlinkSync, realpathSync, symlinkSync, linkSync, statSync, type Stats } from "node:fs";
 import { assertDirectoryAncestors, type CodexHomeMode } from "./config.ts";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -120,7 +120,7 @@ function assertIndependentTree(home: string, allowedAuthOrigin?: string, codexEx
         // Official Codex creates these executable aliases and SIGKILL can leave
         // them behind. Permit only the known shape and this launcher's exact binary.
         const local = relative(home, path).split(sep).join("/");
-        if (codexExecutable && /^tmp\/arg0\/codex-arg0[A-Za-z0-9_-]+\/(apply_patch|applypatch|codex-execve-wrapper|codex-linux-sandbox)$/.test(local)) {
+        if (codexExecutable && /^tmp\/arg0(?:-macos)?\/codex-arg0[A-Za-z0-9_-]+\/(apply_patch|applypatch|codex-execve-wrapper|codex-linux-sandbox)$/.test(local)) {
           try { if (realpathSync(path) === codexExecutable) continue; } catch { /* Broken alias: fail closed. */ }
         }
         throw new Error("Independent Codex home must not link configuration or runtime state");
@@ -130,6 +130,93 @@ function assertIndependentTree(home: string, allowedAuthOrigin?: string, codexEx
     }
   };
   inspect(home);
+}
+
+const ALLOWED_CODEX_REMOTE_PLUGIN_MARKETPLACES = new Set([
+  "openai-curated-remote",
+  "created-by-me-remote",
+]);
+const CODEX_REMOTE_PLUGIN_MARKER = ".codex-remote-plugin-install.json";
+const CODEX_REMOTE_PLUGIN_MARKER_MAX_BYTES = 16_384;
+
+function isValidCodexRemotePluginCacheDir(cacheDir: string): boolean {
+  let marketplaces: string[];
+  try {
+    marketplaces = readdirSync(cacheDir);
+  } catch {
+    return false;
+  }
+  for (const marketplace of marketplaces) {
+    if (!ALLOWED_CODEX_REMOTE_PLUGIN_MARKETPLACES.has(marketplace)) return false;
+    const mpPath = join(cacheDir, marketplace);
+    const mpInfo = lstatSync(mpPath, { throwIfNoEntry: false });
+    if (!mpInfo || mpInfo.isSymbolicLink() || !mpInfo.isDirectory()) return false;
+    let pluginsInMp: string[];
+    try {
+      pluginsInMp = readdirSync(mpPath);
+    } catch {
+      return false;
+    }
+    for (const pluginName of pluginsInMp) {
+      const pluginPath = join(mpPath, pluginName);
+      const pluginInfo = lstatSync(pluginPath, { throwIfNoEntry: false });
+      if (!pluginInfo || pluginInfo.isSymbolicLink() || !pluginInfo.isDirectory()) return false;
+      const markerPath = join(pluginPath, CODEX_REMOTE_PLUGIN_MARKER);
+      const markerInfo = lstatSync(markerPath, { throwIfNoEntry: false });
+      if (
+        !markerInfo ||
+        markerInfo.isSymbolicLink() ||
+        !markerInfo.isFile() ||
+        markerInfo.size <= 0 ||
+        markerInfo.size > CODEX_REMOTE_PLUGIN_MARKER_MAX_BYTES
+      ) {
+        return false;
+      }
+      try {
+        const parsed = JSON.parse(readFileSync(markerPath, "utf8")) as any;
+        if (
+          !parsed ||
+          typeof parsed !== "object" ||
+          Array.isArray(parsed) ||
+          Object.prototype.hasOwnProperty.call(parsed, "__proto__") ||
+          typeof parsed.remote_plugin_id !== "string" ||
+          !parsed.remote_plugin_id.trim() ||
+          RUNTIME_CTRL_RE.test(parsed.remote_plugin_id)
+        ) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function isAllowedAuthOnlyPluginsDir(pluginsDir: string): boolean {
+  const pluginsInfo = lstatSync(pluginsDir, { throwIfNoEntry: false });
+  if (!pluginsInfo) return true;
+  if (pluginsInfo.isSymbolicLink() || !pluginsInfo.isDirectory()) return false;
+  let pluginEntries: string[];
+  try {
+    pluginEntries = readdirSync(pluginsDir);
+  } catch {
+    return false;
+  }
+  if (pluginEntries.length === 0) return false;
+  for (const entry of pluginEntries) {
+    if (entry !== "cache" && entry !== ".remote-plugin-install-staging") return false;
+    const entryPath = join(pluginsDir, entry);
+    const entryInfo = lstatSync(entryPath, { throwIfNoEntry: false });
+    // Staging directory may vanish concurrently between readdir and lstat.
+    if (!entryInfo) {
+      if (entry === ".remote-plugin-install-staging") continue;
+      return false;
+    }
+    if (entryInfo.isSymbolicLink() || !entryInfo.isDirectory()) return false;
+    if (entry === "cache" && !isValidCodexRemotePluginCacheDir(entryPath)) return false;
+  }
+  return true;
 }
 
 /** Reuse operator configuration, never the desktop's databases, sessions or writer locks. */
@@ -173,8 +260,12 @@ export function prepareRuntimeHome(
     prepareHomeDirectory(stateDir, home);
     if (lstatSync(home).isSymbolicLink() || realpathSync(home) === legacyHome) throw new Error("auth-only home must be independent");
     // A reused directory must not smuggle in unrelated configuration or plugins.
-    for (const name of ["config.toml", "AGENTS.md", "rules", "plugins", "hooks.json"]) {
+    for (const name of ["config.toml", "AGENTS.md", "rules", "hooks.json"]) {
       try { lstatSync(join(home, name)); } catch (e: any) { if (e.code === "ENOENT") continue; throw e; }
+      throw new Error("auth-only home contains unexpected configuration; use a fresh state root");
+    }
+    const plugins = join(home, "plugins");
+    if (!isAllowedAuthOnlyPluginsDir(plugins)) {
       throw new Error("auth-only home contains unexpected configuration; use a fresh state root");
     }
     const skills = join(home, "skills");
