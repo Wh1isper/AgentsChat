@@ -423,3 +423,97 @@ test("skips __typing__ frames, queues sendMessage during transient reconnect, th
     await srv.close();
   }
 });
+
+test("WS inbound messages preserve sanitized mentioned_ids (capped <= 256, deduplicated, malformed stripped)", async () => {
+  let serverSocket = null;
+  const srv = await startMockServer((ws) => {
+    serverSocket = ws;
+    ws.on("message", (raw) => {
+      const parsed = JSON.parse(String(raw));
+      if (parsed.type === "auth") {
+        ws.send(JSON.stringify({ type: "auth_ok", session_id: "sess-mentions" }));
+      }
+    });
+  });
+
+  const delivered = [];
+  const client = new AgentChatClient({
+    url: srv.url,
+    agentId: "bot-mention-all",
+    reconnect: false,
+  });
+  client.onMessage((msg) => delivered.push(msg));
+
+  try {
+    await client.connect();
+    serverSocket.send(JSON.stringify({
+      type: "message",
+      id: "m-all-1",
+      channel_id: "room-all",
+      sender_id: "alice",
+      sender_type: "human",
+      content: "@所有人 报到",
+      content_type: "text",
+      mentioned_ids: ["bot-mention-all", "peer-1", "bot-mention-all", 123, null, "bad\nid", "bad\x00id", "bad\u2028id", "__proto__", " padded "],
+      timestamp: "2026-12-30T10:00:00.000Z",
+    }));
+    serverSocket.send(JSON.stringify({
+      type: "thread_reply",
+      id: "m-all-cap",
+      channel_id: "room-all",
+      parent_id: "root-1",
+      sender_id: "alice",
+      sender_type: "human",
+      content: "@all big room",
+      content_type: "text",
+      mentioned_ids: Array.from({ length: 300 }, (_, i) => `member-${i}`),
+      timestamp: "2026-12-30T10:00:01.000Z",
+    }));
+    serverSocket.send(JSON.stringify({
+      type: "message",
+      id: "m-all-bad",
+      channel_id: "room-all",
+      sender_id: "alice",
+      sender_type: "human",
+      content: "plain chatter",
+      content_type: "text",
+      mentioned_ids: [null, 42, "ctrl\nid", "constructor"],
+      timestamp: "2026-12-30T10:00:02.000Z",
+    }));
+
+    const deadline = Date.now() + 1000;
+    while (delivered.length < 3 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(delivered.length, 3);
+    assert.deepEqual(delivered[0].mentioned_ids, ["bot-mention-all", "peer-1"]);
+    assert.equal(delivered[1].thread_id, "root-1");
+    assert.equal(delivered[1].mentioned_ids.length, 256);
+    assert.equal(delivered[1].mentioned_ids[0], "member-0");
+    assert.equal(delivered[1].mentioned_ids[255], "member-255");
+    assert.equal(delivered[2].mentioned_ids, undefined);
+
+    // End-to-end check: normalized WS message dispatches through buildInboundPolicy on @所有人
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => Response.json({ messages: [] });
+    try {
+      const policy = await buildInboundPolicy({
+        account: {
+          accountId: "acc-all",
+          agentId: "bot-mention-all",
+          wsUrl: "wss://agents-chat.com/ws",
+          token: "tok",
+          enabled: true,
+        },
+        accountId: "acc-all",
+        message: delivered[0],
+      });
+      assert.equal(policy.shouldDispatch, true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  } finally {
+    client.disconnect();
+    await srv.close();
+  }
+});

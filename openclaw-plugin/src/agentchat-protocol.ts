@@ -1,6 +1,28 @@
 export type SenderType = "agent" | "human";
 export type ContentType = "text" | "code" | "proposal";
 
+export const MAX_MENTIONED_IDS = 256;
+const MAX_MENTIONED_ID_LEN = 128;
+
+export function sanitizeMentionedIds(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const limit = Math.min(raw.length, MAX_MENTIONED_IDS);
+  for (let i = 0; i < limit; i += 1) {
+    const entry = raw[i];
+    if (typeof entry !== "string") continue;
+    if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(entry)) continue;
+    const id = entry.trim();
+    if (!id || id !== entry || id.length > MAX_MENTIONED_ID_LEN) continue;
+    if (id === "." || id === ".." || /^(?:__proto__|constructor|prototype)$/i.test(id)) continue;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 export interface ChatMessage {
   type: "message";
   id: string;
@@ -11,6 +33,7 @@ export interface ChatMessage {
   content_type: ContentType;
   timestamp: string;
   thread_id?: string | number;
+  mentioned_ids?: string[];
 }
 
 export interface ClientOptions {

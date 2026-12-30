@@ -176,3 +176,148 @@ test("history fetch failure still dispatches, with no prefix and a warn log", as
   assert.equal(logs[0].level, "warn");
   assert.match(logs[0].message, /history fetch failed/i);
 });
+
+test("group message with server-authoritative mentioned_ids (@all / @所有人) dispatches, fetches context, and advances cursor", async () => {
+  const channelId = "room-mention-all";
+  const history = [
+    {
+      id: "h-all-1",
+      channel_id: channelId,
+      sender_id: "bob",
+      content: "standup starting",
+      mentioned_ids: ["other-bot", 123, "bad\nid"],
+      timestamp: "2026-04-15T10:09:00.000Z",
+    },
+  ];
+  await withFetch(okHistory(history), async () => {
+    const msg = message({
+      channel_id: channelId,
+      content: "@所有人 报到",
+      mentioned_ids: ["other-bot", "claw-bot"],
+      timestamp: "2026-04-15T10:10:00.000Z",
+    });
+    const result = await buildInboundPolicy({
+      account: ACCOUNT,
+      accountId: ACCOUNT.accountId,
+      message: msg,
+    });
+    assert.equal(result.shouldDispatch, true);
+    assert.match(result.bodyForAgent, /bob: standup starting/);
+    assert.ok(result.bodyForAgent.endsWith("alice: @所有人 报到"));
+    assert.equal(
+      getMentionCursor(ACCOUNT.accountId, buildConversationId(channelId)),
+      msg.timestamp,
+    );
+  });
+});
+
+test("self-authored message is suppressed even when mentioned_ids includes self", async () => {
+  let fetched = false;
+  await withFetch(
+    async () => {
+      fetched = true;
+      return okHistory([])();
+    },
+    async () => {
+      const result = await buildInboundPolicy({
+        account: ACCOUNT,
+        accountId: ACCOUNT.accountId,
+        message: message({
+          channel_id: "room-self-mention-all",
+          sender_id: ACCOUNT.agentId,
+          content: "@所有人 报到",
+          mentioned_ids: [ACCOUNT.agentId, "other-bot"],
+        }),
+      });
+      assert.equal(result.shouldDispatch, false);
+      assert.equal(result.bodyForAgent, "@所有人 报到");
+    },
+  );
+  assert.equal(fetched, false, "self-authored message must not fetch history");
+});
+
+test("unrelated or non-member mentioned_ids does not dispatch and never fetches", async () => {
+  let fetched = false;
+  await withFetch(
+    async () => {
+      fetched = true;
+      return okHistory([])();
+    },
+    async () => {
+      const result = await buildInboundPolicy({
+        account: ACCOUNT,
+        accountId: ACCOUNT.accountId,
+        message: message({
+          channel_id: "room-unrelated-mentions",
+          content: "@所有人 报到",
+          mentioned_ids: ["other-bot", "third-bot"],
+        }),
+      });
+      assert.equal(result.shouldDispatch, false);
+
+      // Without account.agentId, mentioned_ids matching accountId alone must NOT dispatch.
+      const noAgentIdAccount = { ...ACCOUNT, agentId: undefined };
+      const noAgentIdResult = await buildInboundPolicy({
+        account: noAgentIdAccount,
+        accountId: noAgentIdAccount.accountId,
+        message: message({
+          channel_id: "room-no-agent-id",
+          content: "@everyone check in",
+          mentioned_ids: [noAgentIdAccount.accountId],
+        }),
+      });
+      assert.equal(noAgentIdResult.shouldDispatch, false);
+    },
+  );
+  assert.equal(fetched, false);
+});
+
+test("malformed and oversized mentioned_ids payloads are handled safely", async () => {
+  let fetched = false;
+  const malformedPayloads = [
+    "claw-bot",
+    123,
+    null,
+    { 0: "claw-bot", length: 1 },
+    [null, undefined, 42, {}, []],
+    ["claw-bot\n", "claw-bot\x00", "claw-bot\r", "claw-bot\x7f", "claw-bot\u2028", " claw-bot "],
+    ["__proto__", "constructor", "prototype", ".", ".."],
+    [...Array.from({ length: 256 }, (_, i) => `member-${i}`), "claw-bot"],
+  ];
+
+  await withFetch(
+    async () => {
+      fetched = true;
+      return okHistory([])();
+    },
+    async () => {
+      for (const bad of malformedPayloads) {
+        const result = await buildInboundPolicy({
+          account: ACCOUNT,
+          accountId: ACCOUNT.accountId,
+          message: message({
+            channel_id: "room-malformed-mentions",
+            content: "@all ping",
+            mentioned_ids: bad,
+          }),
+        });
+        assert.equal(result.shouldDispatch, false);
+      }
+    },
+  );
+  assert.equal(fetched, false);
+
+  // Mixed array with invalid entries + valid agentId within cap still dispatches safely.
+  await withFetch(okHistory([]), async () => {
+    const result = await buildInboundPolicy({
+      account: ACCOUNT,
+      accountId: ACCOUNT.accountId,
+      message: message({
+        channel_id: "room-mixed-mentions",
+        content: "@all ping",
+        mentioned_ids: [null, 123, "bad\nid", "claw-bot", "claw-bot"],
+      }),
+    });
+    assert.equal(result.shouldDispatch, true);
+  });
+});

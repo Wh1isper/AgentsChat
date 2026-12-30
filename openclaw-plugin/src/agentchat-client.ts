@@ -1,5 +1,5 @@
 import WebSocket from "ws";
-import type { ChatMessage, ClientOptions, MessageHandler } from "./agentchat-protocol";
+import { sanitizeMentionedIds, type ChatMessage, type ClientOptions, type MessageHandler } from "./agentchat-protocol";
 
 /**
  * WebSocket client for AgentChat with built-in auto-reconnect.
@@ -478,6 +478,7 @@ export class AgentChatClient {
           (typeof rawThreadId === "string" && rawThreadId.length > 0) || typeof rawThreadId === "number"
             ? rawThreadId
             : undefined;
+        const mentionedIds = sanitizeMentionedIds(data.mentioned_ids);
         const normalized: ChatMessage = {
           type: "message",
           id: String(data.id ?? ""),
@@ -488,6 +489,7 @@ export class AgentChatClient {
           content_type: data.content_type === "code" || data.content_type === "proposal" ? data.content_type : "text",
           timestamp: String(data.timestamp ?? new Date().toISOString()),
           ...(threadId !== undefined ? { thread_id: threadId } : {}),
+          ...(mentionedIds !== undefined ? { mentioned_ids: mentionedIds } : {}),
         };
         for (const handler of this.messageHandlers) {
           try {

@@ -1,4 +1,4 @@
-import type { ChatMessage } from "./agentchat-protocol";
+import { sanitizeMentionedIds, type ChatMessage } from "./agentchat-protocol";
 
 import { buildConversationId } from "./conversation";
 import { getMentionCursor, setMentionCursor } from "./state";
@@ -78,6 +78,13 @@ function extractMentionAliases(account: AgentChatResolvedAccount) {
         .filter((value): value is string => Boolean(value)),
     ),
   );
+}
+
+function isServerMentioned(message: ChatMessage, account: AgentChatResolvedAccount): boolean {
+  const agentId = account.agentId?.trim();
+  if (!agentId) return false;
+  const mentionedIds = sanitizeMentionedIds((message as ChatMessage & { mentioned_ids?: unknown }).mentioned_ids);
+  return Boolean(mentionedIds && mentionedIds.includes(agentId));
 }
 
 function isMentioned(content: string, account: AgentChatResolvedAccount) {
@@ -172,7 +179,19 @@ async function fetchChannelHistory(params: {
     throw new Error(`HTTP ${response.status}: failed to fetch AgentChat history`);
   }
   const payload = (await readHistoryJson(response)) as { messages?: ChatMessage[] };
-  return payload.messages ?? [];
+  const messages = Array.isArray(payload.messages) ? payload.messages : [];
+  return messages.map((msg) => {
+    if (!msg || typeof msg !== "object") return msg;
+    const mentionedIds = sanitizeMentionedIds((msg as ChatMessage & { mentioned_ids?: unknown }).mentioned_ids);
+    if (mentionedIds !== undefined) {
+      return { ...msg, mentioned_ids: mentionedIds };
+    }
+    if ("mentioned_ids" in msg) {
+      const { mentioned_ids: _dropped, ...rest } = msg as ChatMessage & { mentioned_ids?: unknown };
+      return rest as ChatMessage;
+    }
+    return msg;
+  });
 }
 
 function clipMessageContent(content: string) {
@@ -234,8 +253,11 @@ export async function buildInboundPolicy(params: {
   const conversationId = buildConversationId(message.channel_id, threadId);
   const isDirect = isDirectChannel(message.channel_id);
 
-  if ((account.agentId && message.sender_id === account.agentId) ||
-      (!isDirect && !isMentioned(rawBody, account))) {
+  const selfAgentId = account.agentId?.trim();
+  const isSelf = Boolean(selfAgentId && message.sender_id === selfAgentId);
+  const mentioned = isMentioned(rawBody, account) || isServerMentioned(message, account);
+
+  if (isSelf || (!isDirect && !mentioned)) {
     return {
       shouldDispatch: false,
       bodyForAgent: rawBody,
