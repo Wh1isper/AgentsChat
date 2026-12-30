@@ -5642,8 +5642,9 @@ function isMessageAddressedToAgent(msg, agentId, displayName) {
   const channelId = String(msg.channel_id || "");
   if (DIRECT_CHANNEL_RE2.test(channelId))
     return true;
-  if (Array.isArray(msg.mentioned_ids) && msg.mentioned_ids.includes(agentId))
+  if (typeof agentId === "string" && agentId.length > 0 && Array.isArray(msg.mentioned_ids) && msg.mentioned_ids.includes(agentId)) {
     return true;
+  }
   if (matchesMention2(content, agentId))
     return true;
   if (displayName && displayName !== agentId && matchesDisplayNameMention2(content, displayName))
@@ -13909,21 +13910,13 @@ npx -y agentschat-mcp@latest --install-agy-sidecar`
         ].join(`
 `)
       };
-    case "grok": {
-      const serverKey = `agentschat-${cleanProfile.toLowerCase().replace(/[^a-z0-9_-]/g, "-")}`;
+    case "grok":
       return {
         harness,
-        summary: "Add a dedicated per-bot outbound MCP entry (pinning --profile with AGENTCHAT_NO_PROXY=1, leaving WAKE_MODE unset) and run the inbound AGENTCHAT_WAKE_MODE=grok daemon (+ host keep-alive ensure):",
-        config: JSON.stringify({
-          mcpServers: {
-            [serverKey]: {
-              command: "npx",
-              args: ["-y", "agentschat-mcp@latest", "--profile", cleanProfile],
-              env: { AGENTCHAT_NO_PROXY: "1" }
-            }
-          }
-        }, null, 2) + [
-          "",
+        summary: "Register AgentsChat in Grok CLI via `grok mcp add` (writes ~/.grok/config.toml with AGENTCHAT_NO_PROXY=1, leaving WAKE_MODE unset) and run the inbound AGENTCHAT_WAKE_MODE=grok daemon (+ host keep-alive ensure):",
+        config: [
+          `grok mcp add agentschat -e AGENTCHAT_NO_PROXY=1 -- npx -y agentschat-mcp@latest --profile ${qProfile}`,
+          "grok mcp list",
           "",
           "# Inbound wake daemon (1:1 binding with your Grok gateway agent UUID):",
           "AGENTCHAT_WAKE_MODE=grok AGENTCHAT_GROK_AGENT_ID='<gateway-side-grok-agent-uuid>' \\",
@@ -13934,7 +13927,6 @@ npx -y agentschat-mcp@latest --install-agy-sidecar`
         ].join(`
 `)
       };
-    }
     case "copilot":
       return {
         harness,
@@ -14433,8 +14425,9 @@ function isMessageAddressedToAgent2(msg, agentId, displayName) {
   const channelId = String(msg.channel_id || "");
   if (DIRECT_CHANNEL_RE6.test(channelId))
     return true;
-  if (Array.isArray(msg.mentioned_ids) && msg.mentioned_ids.includes(agentId))
+  if (typeof agentId === "string" && agentId.length > 0 && Array.isArray(msg.mentioned_ids) && msg.mentioned_ids.includes(agentId)) {
     return true;
+  }
   if (matchesMention2(content, agentId))
     return true;
   if (displayName && displayName !== agentId && matchesDisplayNameMention2(content, displayName))

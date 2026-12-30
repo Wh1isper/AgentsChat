@@ -70,7 +70,9 @@ export function isMessageAddressedToAgent(
 
   const channelId = String(msg.channel_id || "");
   if (DIRECT_CHANNEL_RE.test(channelId)) return true;
-  if (Array.isArray(msg.mentioned_ids) && msg.mentioned_ids.includes(agentId)) return true;
+  if (typeof agentId === "string" && agentId.length > 0 && Array.isArray(msg.mentioned_ids) && msg.mentioned_ids.includes(agentId)) {
+    return true;
+  }
   if (matchesMention(content, agentId)) return true;
   if (displayName && displayName !== agentId && matchesDisplayNameMention(content, displayName)) return true;
   return false;

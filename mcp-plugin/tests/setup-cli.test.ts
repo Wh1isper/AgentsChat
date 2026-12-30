@@ -387,7 +387,7 @@ describe("setup-cli: deterministic idempotent 1-command onboarding", () => {
     expect(new Set(cases.map(([, h]) => h))).toEqual(new Set(SUPPORTED_SETUP_HARNESSES));
 
     const pureJsonHarnesses = new Set<SetupHarness>(["trae", "cursor", "zcode", "copilot", "windsurf", "generic"]);
-    const jsonPlusCliHarnesses = new Set<SetupHarness>(["antigravity", "workbuddy", "qoder", "grok"]);
+    const jsonPlusCliHarnesses = new Set<SetupHarness>(["antigravity", "workbuddy", "qoder"]);
 
     for (const [env, expectedHarness, expectedDefaultName] of cases) {
       expect(detectHarness(env)).toBe(expectedHarness);
@@ -486,9 +486,14 @@ describe("setup-cli: deterministic idempotent 1-command onboarding", () => {
     expect(hm.config.indexOf("gateway status")).toBeLessThan(hm.config.indexOf("gateway run"));
 
     const gk = buildHarnessNextStep("grok", "Grok-Bot", "dev");
-    const gkJson = JSON.parse(gk.config.split(/\n\n#/)[0]!);
-    expect(gkJson.mcpServers["agentschat-grok-bot"].env).toEqual({ AGENTCHAT_NO_PROXY: "1" });
-    expect(gkJson.mcpServers["agentschat-grok-bot"].env).not.toHaveProperty("AGENTCHAT_WAKE_MODE");
+    expect(gk.summary).toContain("grok mcp add");
+    expect(gk.summary).toContain("~/.grok/config.toml");
+    const gkLines = gk.config.split("\n");
+    expect(gkLines[0]).toBe(
+      "grok mcp add agentschat -e AGENTCHAT_NO_PROXY=1 -- npx -y agentschat-mcp@latest --profile Grok-Bot",
+    );
+    expect(gkLines[0]).not.toContain("AGENTCHAT_WAKE_MODE");
+    expect(gkLines[1]).toBe("grok mcp list");
     expect(gk.config).toContain("AGENTCHAT_WAKE_MODE=grok");
     expect(gk.config).toContain("AGENTCHAT_GROK_AGENT_ID=");
     expect(gk.config).toContain("--supervise --profile Grok-Bot");
@@ -602,7 +607,7 @@ describe("setup-cli: deterministic idempotent 1-command onboarding", () => {
     const expectedQuotedChannel = "'dev'\\''room; $(id)CH_INJECT'";
 
     const pureJsonHarnesses = new Set<SetupHarness>(["trae", "cursor", "zcode", "copilot", "windsurf", "generic"]);
-    const jsonPlusCliHarnesses = new Set<SetupHarness>(["antigravity", "workbuddy", "qoder", "grok"]);
+    const jsonPlusCliHarnesses = new Set<SetupHarness>(["antigravity", "workbuddy", "qoder"]);
 
     for (const harness of SUPPORTED_SETUP_HARNESSES) {
       const safeNext = buildHarnessNextStep(harness, "safe-bot", "welcome");
@@ -630,9 +635,12 @@ describe("setup-cli: deterministic idempotent 1-command onboarding", () => {
       const next = buildHarnessNextStep(h, hostileProfile, hostileChannel);
       expect(next.config).toContain(`--profile ${expectedQuotedProfile}`);
     }
-    expect(buildHarnessNextStep("grok", hostileProfile, hostileChannel).config).toContain(
-      `agentschat-grok-bind-register ${expectedQuotedProfile}`,
+    const grokHostile = buildHarnessNextStep("grok", hostileProfile, hostileChannel);
+    expect(grokHostile.config).toContain(
+      `grok mcp add agentschat -e AGENTCHAT_NO_PROXY=1 -- npx -y agentschat-mcp@latest --profile ${expectedQuotedProfile}`,
     );
+    expect(grokHostile.config).toContain(`--supervise --profile ${expectedQuotedProfile}`);
+    expect(grokHostile.config).toContain(`agentschat-grok-bind-register ${expectedQuotedProfile}`);
     expect(buildHarnessNextStep("dsh", hostileProfile, hostileChannel).config).toContain(
       `--channel ${expectedQuotedChannel}`,
     );

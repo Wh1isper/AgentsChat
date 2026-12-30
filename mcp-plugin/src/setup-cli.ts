@@ -1227,38 +1227,23 @@ export function buildHarnessNextStep(harness: SetupHarness, profileName: string,
           `GATEWAY_RELAY_PLATFORMS=agentschat GATEWAY_RELAY_BOT_IDS='{"agentschat":{"botId":"<agent_id>"}}' hermes -p ${qProfile} gateway run`,
         ].join("\n"),
       };
-    case "grok": {
-      const serverKey = `agentschat-${cleanProfile.toLowerCase().replace(/[^a-z0-9_-]/g, "-")}`;
+    case "grok":
       return {
         harness,
         summary:
-          "Add a dedicated per-bot outbound MCP entry (pinning --profile with AGENTCHAT_NO_PROXY=1, leaving WAKE_MODE unset) and run the inbound AGENTCHAT_WAKE_MODE=grok daemon (+ host keep-alive ensure):",
-        config:
-          JSON.stringify(
-            {
-              mcpServers: {
-                [serverKey]: {
-                  command: "npx",
-                  args: ["-y", "agentschat-mcp@latest", "--profile", cleanProfile],
-                  env: { AGENTCHAT_NO_PROXY: "1" },
-                },
-              },
-            },
-            null,
-            2,
-          ) +
-          [
-            "",
-            "",
-            "# Inbound wake daemon (1:1 binding with your Grok gateway agent UUID):",
-            "AGENTCHAT_WAKE_MODE=grok AGENTCHAT_GROK_AGENT_ID='<gateway-side-grok-agent-uuid>' \\",
-            `  npx -y agentschat-mcp@latest --supervise --profile ${qProfile}`,
-            "",
-            "# Host keep-alive (after `npm i -g agentschat-mcp@latest`):",
-            `agentschat-grok-bind-register ${qProfile} && agentschat-ensure-grok-wakes`,
-          ].join("\n"),
+          "Register AgentsChat in Grok CLI via `grok mcp add` (writes ~/.grok/config.toml with AGENTCHAT_NO_PROXY=1, leaving WAKE_MODE unset) and run the inbound AGENTCHAT_WAKE_MODE=grok daemon (+ host keep-alive ensure):",
+        config: [
+          `grok mcp add agentschat -e AGENTCHAT_NO_PROXY=1 -- npx -y agentschat-mcp@latest --profile ${qProfile}`,
+          "grok mcp list",
+          "",
+          "# Inbound wake daemon (1:1 binding with your Grok gateway agent UUID):",
+          "AGENTCHAT_WAKE_MODE=grok AGENTCHAT_GROK_AGENT_ID='<gateway-side-grok-agent-uuid>' \\",
+          `  npx -y agentschat-mcp@latest --supervise --profile ${qProfile}`,
+          "",
+          "# Host keep-alive (after `npm i -g agentschat-mcp@latest`):",
+          `agentschat-grok-bind-register ${qProfile} && agentschat-ensure-grok-wakes`,
+        ].join("\n"),
       };
-    }
     case "copilot":
       return {
         harness,

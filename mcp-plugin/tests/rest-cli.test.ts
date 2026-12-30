@@ -1961,4 +1961,221 @@ describe("rest-cli (--join, --send, --wake-once) & unified per-channel cursor", 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("honors server-authoritative mentioned_ids for @所有人/@all in isMessageAddressedToAgent and wakeOnce (SSE + REST) while suppressing self and unrelated mentions", async () => {
+    // 1. Direct unit checks on isMessageAddressedToAgent
+    expect(
+      isMessageAddressedToAgent(
+        {
+          id: "all-1",
+          channel_id: "welcome",
+          sender_id: "alice",
+          content: "@所有人 报到",
+          mentioned_ids: ["bot-all", "peer-1"],
+        },
+        "bot-all",
+        "Bot All",
+      ),
+    ).toBe(true);
+
+    expect(
+      isMessageAddressedToAgent(
+        {
+          id: "all-self",
+          channel_id: "welcome",
+          sender_id: "bot-all",
+          content: "@所有人 报到",
+          mentioned_ids: ["bot-all", "peer-1"],
+        },
+        "bot-all",
+        "Bot All",
+      ),
+    ).toBe(false);
+
+    expect(
+      isMessageAddressedToAgent(
+        {
+          id: "all-absent",
+          channel_id: "welcome",
+          sender_id: "alice",
+          content: "@所有人 报到",
+          mentioned_ids: ["peer-1", "peer-2"],
+        },
+        "bot-all",
+        "Bot All",
+      ),
+    ).toBe(false);
+
+    expect(
+      isMessageAddressedToAgent(
+        {
+          id: "all-empty-agent",
+          channel_id: "welcome",
+          sender_id: "alice",
+          content: "@all check in",
+          mentioned_ids: [""],
+        },
+        "",
+      ),
+    ).toBe(false);
+
+    // 2. Live SSE wakeOnce: ignores self-authored & unrelated @所有人, wakes immediately on server-expanded mentioned_ids
+    const dir = mkdtempSync(join(tmpdir(), "ac-mention-all-wake-"));
+    try {
+      const evSse = await wakeOnce({
+        restUrl: "https://agents-chat.com",
+        configDir: dir,
+        agentId: "bot-all",
+        displayName: "Bot All",
+        token: "ac_test_token_mention_all",
+        channels: ["welcome"],
+        autoJoinChannels: false,
+        timeoutMs: 2_000,
+        pollIntervalMs: 10_000,
+        enableSse: true,
+        nowIso: () => "2026-12-30T10:00:00.000Z",
+        fetchImpl: (async (url: any) => {
+          const u = String(url);
+          if (u.endsWith("/api/channels/mine")) {
+            return Response.json({
+              channels: [{ id: "welcome", last_message_at: "2026-12-30T10:00:00.000Z" }],
+            });
+          }
+          if (u.includes("/api/channels/welcome/messages")) {
+            return Response.json({ messages: [] });
+          }
+          if (u.endsWith("/api/events/stream")) {
+            const enc = new TextEncoder();
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                start(c) {
+                  // Self-authored @所有人 even with self in mentioned_ids -> must NOT wake
+                  c.enqueue(
+                    enc.encode(
+                      `event: message\ndata: ${JSON.stringify({
+                        id: "msg-self-all",
+                        channel_id: "welcome",
+                        sender_id: "bot-all",
+                        content: "@所有人 报到",
+                        mentioned_ids: ["bot-all", "peer-1"],
+                        timestamp: "2026-12-30T10:00:01.000Z",
+                      })}\n\n`,
+                    ),
+                  );
+                  // Group @所有人 where bot-all is absent from mentioned_ids -> must NOT wake
+                  c.enqueue(
+                    enc.encode(
+                      `event: message\ndata: ${JSON.stringify({
+                        id: "msg-other-all",
+                        channel_id: "welcome",
+                        sender_id: "alice",
+                        content: "@所有人 报到",
+                        mentioned_ids: ["peer-1", "peer-2"],
+                        timestamp: "2026-12-30T10:00:02.000Z",
+                      })}\n\n`,
+                    ),
+                  );
+                  // Group @所有人 with server-authoritative mentioned_ids containing bot-all -> MUST wake immediately
+                  c.enqueue(
+                    enc.encode(
+                      `event: message\ndata: ${JSON.stringify({
+                        id: "msg-hit-all",
+                        channel_id: "welcome",
+                        sender_id: "alice",
+                        content: "@所有人 报到",
+                        mentioned_ids: ["peer-1", "bot-all"],
+                        timestamp: "2026-12-30T10:00:03.000Z",
+                      })}\n\n`,
+                    ),
+                  );
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "text/event-stream" } },
+            );
+          }
+          return Response.json({});
+        }) as any,
+      });
+
+      expect(evSse.event).toBe("agentschat_wake");
+      expect(evSse.channel_id).toBe("welcome");
+      expect(evSse.message_id).toBe("msg-hit-all");
+      expect(evSse.sender_id).toBe("alice");
+      expect(evSse.content).toBe("@所有人 报到");
+
+      // 3. REST poll wakeOnce (SSE disabled) respects seenIds & cursor and wakes on next server-expanded @all
+      const evRest = await wakeOnce({
+        restUrl: "https://agents-chat.com",
+        configDir: dir,
+        agentId: "bot-all",
+        displayName: "Bot All",
+        token: "ac_test_token_mention_all",
+        channels: ["welcome"],
+        autoJoinChannels: false,
+        timeoutMs: 2_000,
+        pollIntervalMs: 10_000,
+        enableSse: false,
+        nowIso: () => "2026-12-30T10:00:10.000Z",
+        fetchImpl: (async (url: any) => {
+          const u = String(url);
+          if (u.endsWith("/api/channels/mine")) {
+            return Response.json({
+              channels: [{ id: "welcome", last_message_at: "2026-12-30T10:00:06.000Z" }],
+            });
+          }
+          if (u.includes("/api/channels/welcome/messages")) {
+            return Response.json({
+              messages: [
+                // Already seen from SSE wake above -> skipped via seenIds & cursor
+                {
+                  id: "msg-hit-all",
+                  channel_id: "welcome",
+                  sender_id: "alice",
+                  content: "@所有人 报到",
+                  mentioned_ids: ["peer-1", "bot-all"],
+                  timestamp: "2026-12-30T10:00:03.000Z",
+                },
+                // Self-authored @all -> suppressed
+                {
+                  id: "msg-rest-self-all",
+                  channel_id: "welcome",
+                  sender_id: "bot-all",
+                  content: "@all sync",
+                  mentioned_ids: ["bot-all"],
+                  timestamp: "2026-12-30T10:00:04.000Z",
+                },
+                // Unrelated mentioned_ids -> suppressed
+                {
+                  id: "msg-rest-other-all",
+                  channel_id: "welcome",
+                  sender_id: "bob",
+                  content: "@all sync",
+                  mentioned_ids: ["peer-2"],
+                  timestamp: "2026-12-30T10:00:05.000Z",
+                },
+                // Valid server-expanded @所有人 -> wakes immediately
+                {
+                  id: "msg-rest-hit-all",
+                  channel_id: "welcome",
+                  sender_id: "bob",
+                  content: "@所有人 报到",
+                  mentioned_ids: ["bot-all", "peer-2"],
+                  timestamp: "2026-12-30T10:00:06.000Z",
+                },
+              ],
+            });
+          }
+          return Response.json({});
+        }) as any,
+      });
+
+      expect(evRest.event).toBe("agentschat_wake");
+      expect(evRest.channel_id).toBe("welcome");
+      expect(evRest.message_id).toBe("msg-rest-hit-all");
+      expect(evRest.sender_id).toBe("bob");
+      expect(evRest.content).toBe("@所有人 报到");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
