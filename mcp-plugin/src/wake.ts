@@ -1662,6 +1662,18 @@ export function scrubInheritedHostSessionEnv(
     const upper = key.toUpperCase();
     if (upper.startsWith("ANTIGRAVITY_") || FOREIGN_HOST_SESSION_ENV_KEYS_UPPER.has(upper)) continue;
     if (upper === "__CFBUNDLEIDENTIFIER" && STRIP_CF_BUNDLE_IDS.has(value.trim().toLowerCase())) continue;
+    if (upper === "NO_PROXY") {
+      // Python httpx crashes with `InvalidURL: Invalid port: ':1]'` on bracketed `[::1]` in NO_PROXY.
+      const normalizedItems: string[] = [];
+      for (const rawEntry of value.split(",")) {
+        const entry = rawEntry.trim();
+        if (!entry) continue;
+        const norm = entry === "[::1]" ? "::1" : entry;
+        if (!normalizedItems.includes(norm)) normalizedItems.push(norm);
+      }
+      if (normalizedItems.length > 0) clean[key] = normalizedItems.join(",");
+      continue;
+    }
     clean[key] = value;
   }
   return clean;

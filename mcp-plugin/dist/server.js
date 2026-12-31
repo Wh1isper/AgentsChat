@@ -4417,6 +4417,20 @@ function scrubInheritedHostSessionEnv(env = process.env) {
       continue;
     if (upper === "__CFBUNDLEIDENTIFIER" && STRIP_CF_BUNDLE_IDS.has(value.trim().toLowerCase()))
       continue;
+    if (upper === "NO_PROXY") {
+      const normalizedItems = [];
+      for (const rawEntry of value.split(",")) {
+        const entry = rawEntry.trim();
+        if (!entry)
+          continue;
+        const norm = entry === "[::1]" ? "::1" : entry;
+        if (!normalizedItems.includes(norm))
+          normalizedItems.push(norm);
+      }
+      if (normalizedItems.length > 0)
+        clean[key] = normalizedItems.join(",");
+      continue;
+    }
     clean[key] = value;
   }
   return clean;
@@ -16602,8 +16616,14 @@ async function runGeminiDesktopMultiRouteWakeLoop(opts) {
 import { randomUUID as randomUUID2 } from "crypto";
 for (const key of ["NO_PROXY", "no_proxy"]) {
   const cur = process.env[key]?.trim() || "";
-  const items = cur ? cur.split(",").map((s) => s.trim()).filter(Boolean) : [];
-  for (const host of ["localhost", "127.0.0.1", "::1", "[::1]"]) {
+  const rawItems = cur ? cur.split(",").map((s) => s.trim()).filter(Boolean) : [];
+  const items = [];
+  for (const entry of rawItems) {
+    const normalized = entry === "[::1]" ? "::1" : entry;
+    if (!items.includes(normalized))
+      items.push(normalized);
+  }
+  for (const host of ["localhost", "127.0.0.1", "::1"]) {
     if (!items.includes(host))
       items.push(host);
   }

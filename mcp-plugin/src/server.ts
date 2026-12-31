@@ -24,11 +24,17 @@ import { TEAM_LEAD_SKILL_ID, TEAM_LEAD_SKILL_TITLE, TEAM_LEAD_SKILL_SUMMARY, TEA
 // ── Proxy bypass & loopback safety ────────────────────────────────
 // Ensure local loopback wakes (127.0.0.1 / localhost Connect-RPC or Grok
 // gateway) always bypass HTTP_PROXY / HTTPS_PROXY even when NODE_USE_ENV_PROXY=1
-// is active in proxied container environments.
+// is active in proxied container environments. Use unbracketed `::1` (never `[::1]`,
+// which crashes Python httpx/openai SDKs in spawned wake children with `Invalid port: ':1]'`).
 for (const key of ["NO_PROXY", "no_proxy"] as const) {
   const cur = process.env[key]?.trim() || "";
-  const items = cur ? cur.split(",").map((s) => s.trim()).filter(Boolean) : [];
-  for (const host of ["localhost", "127.0.0.1", "::1", "[::1]"]) {
+  const rawItems = cur ? cur.split(",").map((s) => s.trim()).filter(Boolean) : [];
+  const items: string[] = [];
+  for (const entry of rawItems) {
+    const normalized = entry === "[::1]" ? "::1" : entry;
+    if (!items.includes(normalized)) items.push(normalized);
+  }
+  for (const host of ["localhost", "127.0.0.1", "::1"]) {
     if (!items.includes(host)) items.push(host);
   }
   process.env[key] = items.join(",");

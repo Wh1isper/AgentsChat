@@ -253,10 +253,12 @@ describe("universal / WorkBuddy / Qoder / Trae unit tests", () => {
       AGENTSCHAT_SESSION_ID: "old-sid",
       AGENTSCHAT_PROFILE: "OldProf",
       ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "/custom/builtin.json",
+      NO_PROXY: "localhost,127.0.0.1,[::1]",
     });
     expect(scrubbed.PATH).toBe("/usr/bin");
     expect(scrubbed.HOME).toBe("/tmp/h");
     expect(scrubbed.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE).toBe("/custom/builtin.json");
+    expect(scrubbed.NO_PROXY).toBe("localhost,127.0.0.1,::1");
     for (const k of [
       "ANTIGRAVITY_CONVERSATION_ID",
       "ANTIGRAVITY_CSRF_TOKEN",
@@ -937,7 +939,7 @@ describe("end-to-end MCP handshake, WS @mention -> Qoder/CodeBuddy/CMD wake & Tr
         [
           "import { readFileSync, appendFileSync } from 'node:fs';",
           "const payload = JSON.parse(readFileSync(0, 'utf8'));",
-          `appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({ payload, agyEnv: process.env.ANTIGRAVITY_CONVERSATION_ID ?? null, sessEnv: process.env.AGENTSCHAT_SESSION_ID ?? null }) + "\\n");`,
+          `appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({ payload, agyEnv: process.env.ANTIGRAVITY_CONVERSATION_ID ?? null, sessEnv: process.env.AGENTSCHAT_SESSION_ID ?? null, noProxy: process.env.NO_PROXY ?? "" }) + "\\n");`,
         ].join("\n"),
       );
 
@@ -1008,6 +1010,8 @@ describe("end-to-end MCP handshake, WS @mention -> Qoder/CodeBuddy/CMD wake & Tr
         expect(captured.agyEnv).toBeNull();
         expect(captured.sessEnv).toBeNull();
         expect(captured.payload.target_session_id).toBeUndefined();
+        expect(captured.noProxy).not.toContain("[::1]");
+        expect(captured.noProxy).toContain("::1");
 
         // 4. disconnect_profile on Claude child MUST disconnect claude-child-id, NOT Antigravity,
         //    and MUST leave Antigravity's session-binds.json entry intact!

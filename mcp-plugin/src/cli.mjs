@@ -328,8 +328,13 @@ if (typeof globalThis.Bun !== "undefined") {
     const childEnv = { ...process.env, NODE_USE_ENV_PROXY: "1" };
     for (const key of ["NO_PROXY", "no_proxy"]) {
       const cur = (childEnv[key] || "").replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, "").trim();
-      const items = cur ? cur.split(",").map((s) => s.trim()).filter(Boolean) : [];
-      for (const host of ["localhost", "127.0.0.1", "::1", "[::1]"]) {
+      const rawItems = cur ? cur.split(",").map((s) => s.trim()).filter(Boolean) : [];
+      const items = [];
+      for (const entry of rawItems) {
+        const normalized = entry === "[::1]" ? "::1" : entry;
+        if (!items.includes(normalized)) items.push(normalized);
+      }
+      for (const host of ["localhost", "127.0.0.1", "::1"]) {
         if (!items.includes(host)) items.push(host);
       }
       childEnv[key] = items.join(",");
