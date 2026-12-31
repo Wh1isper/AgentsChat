@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.36.49 — Python `httpx` / Hermes `NO_PROXY` IPv6 loopback fix (`::1` instead of `[::1]`)
+
+- **Unbracketed `::1` in `NO_PROXY` / `no_proxy` (`src/server.ts`, `src/cli.mjs`, `src/wake.ts`)**: stops appending bracketed `[::1]` to `NO_PROXY` / `no_proxy` and normalizes any inherited `[::1]` entry to `::1` before spawning wake children, preventing Python `httpx` / OpenAI SDK clients (including Hermes Agent) from crashing at startup with `InvalidURL: Invalid port: ':1]'`.
+
 ## 0.36.48 — Cross-harness session/identity isolation, ZCode.app 0.17+ bundled provider wake, Codex `auth-only` restart compatibility & Grok 1.0.5 setup
 
 - **Cross-harness session env scrubbing & explicit-profile isolation (`src/wake.ts`, `src/session-bind.ts`, `src/server.ts`)**: `scrubInheritedHostSessionEnv()` strips inherited parent-IDE session/override env vars (`ANTIGRAVITY_*`, `__CFBundleIdentifier`, DSH, `CURSOR_CONVERSATION_ID`, `CLAUDE_CODE_SESSION_ID`, `ZCODE_SESSION_ID`, `AGENTSCHAT_CODEX_IDENTITY`, etc.) before spawning `AGENTCHAT_WAKE_CMD` and CLI-resume wake children; `server.oninitialized`, `detectRuntimeSession(preferredRuntime)`, and `resolveOwnedSlotFallbackSession()` prevent inherited host session envs from hijacking explicit `--profile` / `--name` / project / token launches, stealing locks or `session-binds.json` entries across harnesses, or leaking native wakes across hosts while still recovering the child harness's own session ID.
